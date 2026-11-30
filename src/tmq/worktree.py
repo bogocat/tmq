@@ -187,8 +187,8 @@ def create(repo: RepoEntry, issue_number: int, title: str, issue_type: str) -> W
 def head_branch(repo: RepoEntry, pr_head_ref: str) -> WorktreeResult:
     """Return a working tree checked out at the PR's head_ref.
 
-    Used by `tmq review` only: the agent should edit on the PR branch, not
-    main. If the PR branch is already checked out in a worktree, reuse that
+    Used by `tmq review` and `tmq fix-review`: the agent should edit on the
+    PR branch, not main. If the PR branch is already checked out in a worktree, reuse that
     worktree; otherwise the agent will need to run a fresh `git checkout`
     inside the main checkout (which we don't do automatically because the
     bash tool didn't either — it'd risk clobbering the operator's session).

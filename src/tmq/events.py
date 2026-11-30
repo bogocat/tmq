@@ -27,7 +27,7 @@ owned by the tms repo -- tmq only writes to it. Column map:
   agent           TEXT  (pi | cc | oc)
   provider        TEXT  (pi provider flag value)
   model           TEXT  (pi model flag value)
-  dispatch_type   TEXT  (feature | fix | chore | review)
+  dispatch_type   TEXT  (feature | fix | chore | review | fix-review)
   worktree        TEXT  (the worktree path; empty for in-place)
   session         TEXT  (aoe session name; empty on failure)
   aoe_id_prefix   TEXT  (aoe session id [..8]; join key for transitions)

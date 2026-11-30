@@ -70,7 +70,7 @@ class DispatchResult:
     repo: str
     issue: int
     agent: str
-    type: str  # "feature" | "fix" | "chore" | "review"
+    type: str  # "feature" | "fix" | "chore" | "review" | "fix-review"
     provider: str
     model: str
 
@@ -211,6 +211,43 @@ def _resolve_pr(entry: RepoEntry, number: int) -> gh.PrView:
         return gh.fetch_pr(entry.path, entry.gh, pr_number)
 
 
+def _require_fixable_verdict(slug: str, pr: gh.PrView, verdict: gh.Verdict | None) -> gh.Verdict:
+    """Gate a fix-review on a FAIL verdict that reviewed the current head.
+
+    The command's contract is "fix the P0/P1s from a FAIL verdict". Both
+    weaker states are silent failures, not conveniences (tmq#17 review
+    P1-2/P1-3):
+
+    - PASS: there is nothing to fix, so the dispatched agent would invent
+      work on a green PR — reachable by hand and by any operator/tms race
+      against a fresh re-review.
+    - stale FAIL: the findings may already be resolved; handing them to a
+      fixer produces edits against code that moved.
+    """
+    where = f"{slug}#{pr.number}"
+    if verdict is None:
+        raise TmQCommandError(
+            f"no review verdict found on {where}; nothing to fix — did a review post a <<REVIEW-VERDICT>> line?"
+        )
+    if verdict.result != "FAIL":
+        raise TmQCommandError(
+            f"latest verdict on {where} is {verdict.result} (sha={verdict.sha or 'missing'}); "
+            f"nothing to fix — `tmq fix-review` only acts on a FAIL verdict"
+        )
+    if not verdict.sha:
+        raise TmQCommandError(
+            f"latest FAIL verdict on {where} has no sha= field; cannot prove it reviewed the "
+            f"current head ({pr.head_sha or 'unknown'}) — re-run the review against this head"
+        )
+    if not verdict.matches_head(pr.head_sha):
+        raise TmQCommandError(
+            f"latest FAIL verdict on {where} is stale: verdict sha={verdict.sha}, PR head="
+            f"{pr.head_sha or 'unknown'}; re-review the current head before fixing (or fix the "
+            f"findings by hand if they still apply)"
+        )
+    return verdict
+
+
 def _build_dispatch_result(
     *,
     args: DispatchArgs,
@@ -225,16 +262,12 @@ def _build_dispatch_result(
     _validate_type(args.issue_type)
     repos = load_registry(settings.registry_path)
     entry = get_repo(repos, args.repo)
-    review_body = None
+    review_verdict = None
     if args.issue_type in {"review", "fix-review"}:
         pr = _resolve_pr(entry, args.number)
         if args.issue_type == "fix-review":
-            review_body = gh.latest_verdict_comment(gh.fetch_pr_comments(entry.path, entry.gh, pr.number))
-            if review_body is None:
-                raise TmQCommandError(
-                    f"no review verdict found on {entry.gh}#{pr.number}; "
-                    f"nothing to fix — did a review post a <<REVIEW-VERDICT>> line?"
-                )
+            comments = gh.fetch_pr_comments(entry.path, entry.gh, pr.number)
+            review_verdict = _require_fixable_verdict(entry.gh, pr, gh.latest_verdict(comments))
         wt_res = wt.head_branch(entry, pr.head_ref)
         issue_for_prompt = None
     else:
@@ -271,7 +304,9 @@ def _build_dispatch_result(
         agent=args.agent,
     )
     if pr is not None and args.issue_type == "fix-review":
-        body = prompt_mod.build_fix_review_prompt(prompt_input, pr, review_body or "", session_name=session_name)
+        if review_verdict is None:  # pragma: no cover - the gate above always returns one
+            raise TmQExternalError("unreachable: fix-review prompt build without a verdict")
+        body = prompt_mod.build_fix_review_prompt(prompt_input, pr, review_verdict, session_name=session_name)
     elif pr is not None:
         body = prompt_mod.build_pr_prompt(prompt_input, pr, session_name=session_name)
     else:
@@ -457,6 +492,9 @@ def handle_status(params: dict[str, Any], *, settings: Settings) -> dict[str, An
 HANDLERS: dict[str, Any] = {
     "dispatch": handle_dispatch,
     "review": handle_review,
+    # Manifest command id is `fix_review` (underscore, like list_repos); the
+    # dashed alias keeps a `...fix-review` RPC method resolving too.
+    "fix_review": handle_fix_review,
     "fix-review": handle_fix_review,
     "list_repos": handle_list_repos,
     "status": handle_status,

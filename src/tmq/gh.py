@@ -138,6 +138,9 @@ class PrView:
     state: str
     base_ref: str
     head_ref: str
+    # Current head commit. Carried so the fix-review dispatch can prove the
+    # verdict it is about to fix describes *this* tree (tmq#17 review P1-3).
+    head_sha: str = ""
 
     @classmethod
     def from_json(cls, raw: dict[str, Any]) -> PrView:
@@ -151,11 +154,13 @@ class PrView:
             state=str(raw.get("state") or ""),
             base_ref=str(base),
             head_ref=str(head),
+            head_sha=str(raw.get("headRefOid") or ""),
         )
 
 
 def fetch_pr(cwd: str, gh_slug: str, number: int) -> PrView:
-    """`gh pr view --json number,title,body,url,state,baseRefName,headRefName`."""
+    """`gh pr view --json number,title,body,url,state,baseRefName,headRefName,headRefOid`."""
+    fields = "number,title,body,url,state,baseRefName,headRefName,headRefOid"
     try:
         payload = _gh(
             [
@@ -163,7 +168,7 @@ def fetch_pr(cwd: str, gh_slug: str, number: int) -> PrView:
                 "view",
                 str(number),
                 "--json",
-                "number,title,body,url,state,baseRefName,headRefName",
+                fields,
             ],
             cwd=cwd,
         )
@@ -176,7 +181,7 @@ def fetch_pr(cwd: str, gh_slug: str, number: int) -> PrView:
                 "view",
                 str(number),
                 "--json",
-                "number,title,body,url,state,baseRefName,headRefName",
+                fields,
             ],
             timeout=30.0,
         )
@@ -204,19 +209,53 @@ def fetch_pr_comments(cwd: str, gh_slug: str, number: int) -> list[str]:
     return [str(c["body"]) for c in comments if isinstance(c, dict) and c.get("body")]
 
 
-_VERDICT_RE = re.compile(r"<<REVIEW-VERDICT:\s*(PASS|FAIL)")
+_VERDICT_RE = re.compile(r"<<REVIEW-VERDICT:\s*(PASS|FAIL)(?P<rest>[^>]*)>>")
+_VERDICT_SHA_RE = re.compile(r"\bsha=([0-9a-fA-F]{7,40})\b")
 
 
-def latest_verdict_comment(comments: list[str]) -> str | None:
-    """Return the body of the most recent comment carrying a verdict line.
+@dataclass(frozen=True)
+class Verdict:
+    """A parsed `<<REVIEW-VERDICT: ...>>` line plus the comment that carried it.
+
+    ``result`` and ``sha`` are the two fields the dispatcher must actually act
+    on: a PASS means there is nothing to fix, and a stale sha means the
+    findings may already be resolved (tmq#17 review P1-2 / P1-3).
+    """
+
+    result: str  # "PASS" | "FAIL"
+    sha: str  # the verdict's `sha=` field; "" when the line omitted it
+    body: str  # the full comment body, verbatim
+
+    def matches_head(self, head_sha: str) -> bool:
+        """True when this verdict reviewed the PR's current head commit.
+
+        The verdict contract allows a short (7-char) sha, so compare
+        prefixes in either direction rather than demanding equality.
+        An unknown head (empty) can never be proven current.
+        """
+        reviewed = self.sha.lower()
+        head = (head_sha or "").lower()
+        if not reviewed or not head:
+            return False
+        return reviewed.startswith(head) or head.startswith(reviewed)
+
+
+def latest_verdict(comments: list[str]) -> Verdict | None:
+    """Return the most recent comment carrying a verdict line, parsed.
 
     Reviews post their verdict as a PR comment ending in
-    ``<<REVIEW-VERDICT: PASS|FAIL ...>>`` (see tmq/prompt.py). The most
-    recent such comment is the authoritative state for a fix-review.
+    ``<<REVIEW-VERDICT: PASS|FAIL sha=... ...>>`` (see tmq/prompt.py). The
+    most recent such comment is the authoritative state for a fix-review.
     """
     for body in reversed(comments):
-        if _VERDICT_RE.search(body):
-            return body
+        match = _VERDICT_RE.search(body)
+        if match:
+            sha_match = _VERDICT_SHA_RE.search(match.group("rest"))
+            return Verdict(
+                result=match.group(1),
+                sha=sha_match.group(1) if sha_match else "",
+                body=body,
+            )
     return None
 
 

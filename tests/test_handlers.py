@@ -200,3 +200,90 @@ def test_settings_from_dict_filters_unknown_agents():
     s = handlers.Settings.from_dict({"default_agent": "zz", "allow_root_cc": True})
     assert s.default_agent == "pi"
     assert s.allow_root_cc is True
+
+
+# ── fix-review dispatch decisions (tmq#17 review P1-2 / P1-3) ──────────────
+#
+# The command's whole contract is "fix the P0/P1s from a FAIL verdict *at this
+# head*". These tests pin the three refusal arms, because a wrong-premise
+# dispatch (fixing a PR that passed, or findings from three pushes ago) is
+# silent — the agent just does something plausible to a green PR.
+
+_PR_HEAD = "23b03fc536664f5864991030c0d6921590f6ddb5"
+_CURRENT_FAIL = (
+    "## P0\n1. lint goes red after merging main\n"
+    "<<REVIEW-VERDICT: FAIL sha=23b03fc p0=1 p1=2 rounds=1 panel=deepseek-flash>>"
+)
+
+
+def _fix_review_pr() -> PrView:
+    return PrView(
+        number=17,
+        title="feat: add fix-review dispatch type",
+        body="PR body",
+        url="https://github.com/bogocat/tmq/pull/17",
+        state="OPEN",
+        base_ref="main",
+        head_ref="feat/fix-review-dispatch-type",
+        head_sha=_PR_HEAD,
+    )
+
+
+def _run_fix_review(settings, *, comments, pr=None):
+    """Drive handle_fix_review with gh/worktree mocked; spawn + events mocked too."""
+    with (
+        mock.patch("tmq.gh.fetch_pr", return_value=pr or _fix_review_pr()),
+        mock.patch("tmq.gh.fetch_pr_comments", return_value=comments),
+        mock.patch("tmq.worktree.head_branch", return_value=mock.Mock(cwd="/root/wt-tmq-17", branch="feat/pr-17")),
+        mock.patch("tmq.spawn.spawn") as mock_spawn,
+        mock.patch("tmq.events.log_dispatch", return_value="uuid"),
+    ):
+        mock_spawn.side_effect = lambda req: mock.Mock(
+            mode="tmux", prompt_path=str(req.prompt_path), installed_command=""
+        )
+        return handlers.handle_fix_review({"args": {"repo": "tmq", "issue": 17}}, settings=settings)
+
+
+def test_fix_review_dispatches_author_on_current_head_fail(settings):
+    result = _run_fix_review(settings, comments=["looks fine", _CURRENT_FAIL])
+    assert result["type"] == "fix-review"
+    assert result["session_name"].startswith("fix-review-"), "session naming must match spawn.session_name_for"
+    assert result["branch"] == "feat/pr-17", "fixer must work on the PR's own head branch"
+    with open(result["prompt_path"], encoding="utf-8") as fh:
+        prompt_text = fh.read()
+    assert "## P0" in prompt_text
+    assert "lint goes red" in prompt_text, "findings must be embedded verbatim"
+    assert "<<REVIEW-VERDICT: FAIL sha=23b03fc" in prompt_text, "the verdict line must survive into the prompt"
+    assert "aoe rm" not in prompt_text, "a fixer must not self-close (session stays for re-review)"
+
+
+def test_fix_review_refuses_pass_verdict(settings):
+    comments = [
+        "<<REVIEW-VERDICT: FAIL sha=aaaaaaa p0=1 p1=0 rounds=1 panel=x>>",
+        "<<REVIEW-VERDICT: PASS sha=23b03fc rounds=2 panel=y>>",
+    ]
+    with pytest.raises(handlers.TmQCommandError) as excinfo:
+        _run_fix_review(settings, comments=comments)
+    assert "nothing to fix" in str(excinfo.value)
+    assert "PASS" in str(excinfo.value)
+
+
+def test_fix_review_refuses_stale_fail(settings):
+    comments = ["<<REVIEW-VERDICT: FAIL sha=deadbee p0=2 p1=0 rounds=1 panel=x>>"]
+    with pytest.raises(handlers.TmQCommandError) as excinfo:
+        _run_fix_review(settings, comments=comments)
+    assert "stale" in str(excinfo.value)
+    assert "deadbee" in str(excinfo.value)
+
+
+def test_fix_review_refuses_verdict_without_sha(settings):
+    comments = ["<<REVIEW-VERDICT: FAIL p0=1 p1=0 rounds=1 panel=x>>"]
+    with pytest.raises(handlers.TmQCommandError) as excinfo:
+        _run_fix_review(settings, comments=comments)
+    assert "sha=" in str(excinfo.value)
+
+
+def test_fix_review_without_any_verdict_raises(settings):
+    with pytest.raises(handlers.TmQCommandError) as excinfo:
+        _run_fix_review(settings, comments=["just a normal comment"])
+    assert "no review verdict" in str(excinfo.value)

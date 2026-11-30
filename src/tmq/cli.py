@@ -1,11 +1,10 @@
 """`tmq` CLI: argparse wrapper around the same functions the worker uses.
 
 This is the operator-facing entry point (`tmq <repo> <n>`, `tmq review`,
-etc.). It is intentionally thin: the worker and the CLI both call the
-same handler functions in `tmq.handlers`, so there's exactly one
-implementation per dispatch path. The CLI adds stdout formatting,
-exit codes, and an `argparse` parser; the worker adds JSON-RPC
-envelopes.
+`tmq fix-review`, etc.). It is intentionally thin: the worker and the CLI
+both call the same handler functions in `tmq.handlers`, so there's exactly
+one implementation per dispatch path. The CLI adds stdout formatting,
+exit codes, and an `argparse` parser; the worker adds JSON-RPC envelopes.
 
 Settings are sourced from environment variables when no setting
 override is given (the worker gets them via config.get):
@@ -191,43 +190,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # Review shortcut: `tmq review <repo> <pr>` / `tmq pr <repo> <pr>`.
     if cmd in {"review", "pr"}:
-        if not (second and third):
-            parser.error(f"`tmq {cmd}` requires <repo> and <pr>")
-            return 2
-        try:
-            number = int(third)
-        except ValueError:
-            parser.error(f"PR must be an integer (got {third!r})")
-            return 2
-        return _dispatch(
-            repo=second,
-            number=number,
-            agent=args.agent,
-            type_override="review",
-            provider=args.provider,
-            model=args.model,
-            settings=settings,
-        )
+        return _shortcut(parser, cmd, second, third, type_override="review", args=args, settings=settings)
 
     # Fix-review shortcut: `tmq fix-review <repo> <pr>` (alias: fixreview).
     if cmd in {"fix-review", "fixreview"}:
-        if not (second and third):
-            parser.error(f"`tmq {cmd}` requires <repo> and <pr>")
-            return 2
-        try:
-            number = int(third)
-        except ValueError:
-            parser.error(f"PR must be an integer (got {third!r})")
-            return 2
-        return _dispatch(
-            repo=second,
-            number=number,
-            agent=args.agent,
-            type_override="fix-review",
-            provider=args.provider,
-            model=args.model,
-            settings=settings,
-        )
+        return _shortcut(parser, cmd, second, third, type_override="fix-review", args=args, settings=settings)
 
     # Default: `tmq <repo> <number>`.
     if cmd and second is not None:
@@ -248,6 +215,41 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.print_help()
     return 1
+
+
+def _shortcut(
+    parser: argparse.ArgumentParser,
+    cmd: str,
+    second: str | None,
+    third: str | None,
+    *,
+    type_override: str,
+    args: argparse.Namespace,
+    settings: Settings,
+) -> int:
+    """Parse `<repo> <pr>` for a shortcut subcommand and dispatch it.
+
+    Shared by `review`/`pr` and `fix-review`/`fixreview`. Hoisted so `main()`
+    stays inside its ruff budgets (PLR0912/PLR0915) as shortcuts are added;
+    the duplication was what tipped it over after PR #24 (tmq#17 review P0).
+    """
+    if not (second and third):
+        parser.error(f"`tmq {cmd}` requires <repo> and <pr>")
+        return 2
+    try:
+        number = int(third)
+    except ValueError:
+        parser.error(f"PR must be an integer (got {third!r})")
+        return 2
+    return _dispatch(
+        repo=second,
+        number=number,
+        agent=args.agent,
+        type_override=type_override,
+        provider=args.provider,
+        model=args.model,
+        settings=settings,
+    )
 
 
 def _dispatch(

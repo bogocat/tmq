@@ -56,6 +56,7 @@ def test_fetch_pr_returns_pr_view():
             "state": "OPEN",
             "baseRefName": "main",
             "headRefName": "feat/rebase",
+            "headRefOid": "abc1234deadbeefabc1234deadbeefabc12345",
         }
     )
     with mock.patch("subprocess.run", return_value=_completed(payload, rc=0)):
@@ -63,6 +64,7 @@ def test_fetch_pr_returns_pr_view():
     assert pr.number == 260
     assert pr.base_ref == "main"
     assert pr.head_ref == "feat/rebase"
+    assert pr.head_sha == "abc1234deadbeefabc1234deadbeefabc12345"
 
 
 def test_non_json_raises_gh_error():
@@ -92,17 +94,51 @@ def test_slugify_lowercase_dashes():
     assert gh.slugify("   ") == "x"
 
 
-def test_latest_verdict_comment_returns_most_recent_verdict():
+def test_latest_verdict_returns_result_sha_and_body():
+    """The locator must return a *structured* verdict, not just the comment.
+
+    Returning the body alone threw away the two fields the dispatcher needs to
+    decide whether there is anything to fix (result) and whether the findings
+    describe the current tree (sha) — tmq#17 review P1-2/P1-3.
+    """
     comments = [
         "early comment, no verdict",
-        "review round 1\n<<REVIEW-VERDICT: FAIL sha=aaa p0=1 p1=0 rounds=1 panel=x>>",
-        "review round 2\n<<REVIEW-VERDICT: PASS sha=bbb rounds=2 panel=y>>",
+        "review round 1\n<<REVIEW-VERDICT: FAIL sha=aaaaaaa p0=1 p1=0 rounds=1 panel=x>>",
+        "review round 2\n<<REVIEW-VERDICT: PASS sha=bbbbbbb rounds=2 panel=y>>",
     ]
-    got = gh.latest_verdict_comment(comments)
+    got = gh.latest_verdict(comments)
     assert got is not None
-    assert "PASS sha=bbb" in got
+    assert got.result == "PASS", "the most recent verdict is the authoritative one"
+    assert got.sha == "bbbbbbb"
+    assert "PASS sha=bbbbbbb" in got.body
 
 
-def test_latest_verdict_comment_none_when_absent():
-    assert gh.latest_verdict_comment(["no verdict here", "still nothing"]) is None
-    assert gh.latest_verdict_comment([]) is None
+def test_latest_verdict_keeps_fail_and_sha():
+    comments = ["<<REVIEW-VERDICT: FAIL sha=23b03fc p0=1 p1=2 rounds=1 panel=deepseek-flash>>"]
+    got = gh.latest_verdict(comments)
+    assert got is not None
+    assert got.result == "FAIL"
+    assert got.sha == "23b03fc"
+
+
+def test_latest_verdict_none_when_absent():
+    assert gh.latest_verdict(["no verdict here", "still nothing"]) is None
+    assert gh.latest_verdict([]) is None
+
+
+def test_latest_verdict_sha_missing_is_empty_not_crash():
+    """A verdict line without sha= is malformed but must not explode the parser;
+    the dispatcher refuses it with an actionable message instead."""
+    got = gh.latest_verdict(["<<REVIEW-VERDICT: FAIL p0=1 p1=0>>"])
+    assert got is not None
+    assert got.result == "FAIL"
+    assert got.sha == ""
+
+
+def test_verdict_matches_head_accepts_short_sha():
+    """The verdict contract allows a 7-char sha, so compare prefixes."""
+    verdict = gh.Verdict(result="FAIL", sha="23b03fc", body="")
+    assert verdict.matches_head("23b03fc536664f5864991030c0d6921590f6ddb5")
+    assert verdict.matches_head("23b03fc")
+    assert not verdict.matches_head("6b3b9cb8f0e4d1c2b3a4f5e6d7c8b9a0f1e2d3c4")
+    assert not verdict.matches_head(""), "an unknown head can never be proven current"

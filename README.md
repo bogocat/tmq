@@ -47,13 +47,14 @@ invocation and a plugin invocation do exactly the same work.
 
 ## Commands
 
-The plugin contributes four commands (host-prefixed as
+The plugin contributes five commands (host-prefixed as
 `plugin.bogocat.tmq.<id>`):
 
 | command      | what it does |
 |--------------|--------------|
 | `dispatch`   | fetch issue, worktree, prompt, aoe add + start (or tmux fallback) |
 | `review`     | same as `dispatch` but with `--type review`, resolves issue→PR |
+| `fix_review` | dispatch the author on a PR's latest **FAIL** verdict (refuses PASS or a stale sha); `tmq fix-review <repo> <pr>` |
 | `list_repos` | dump the 21-repo registry (path, gh slug, worktree policy) |
 | `status`     | runtime health + last 10 dispatch events |
 
@@ -81,7 +82,7 @@ pyproject.toml         build + dev tooling (hatchling, ruff, mypy, pytest)
 src/tmq/
   worker.py            the JSON-RPC worker (long-lived, ndjson, bi-directional)
   rpc.py               response builders (MethodNotFoundError -> -32601)
-  handlers.py          the four command handlers (dispatch / review / list_repos / status)
+  handlers.py          the five command handlers (dispatch / review / fix_review / list_repos / status)
   cli.py               argparse wrapper that calls the same handlers
   registry.py          the 21-repo table (data/default_registry.json + user overlay)
   gh.py                gh issue/pr fetch + PR-number resolution (tms#10 review P1)

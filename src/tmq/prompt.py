@@ -22,7 +22,7 @@ from __future__ import annotations
 import textwrap
 from dataclasses import dataclass
 
-from tmq.gh import IssueView, PrView
+from tmq.gh import IssueView, PrView, Verdict
 
 AGENTS_HEADER = """\
 You are a dispatched coding agent.
@@ -155,7 +155,15 @@ or self-approve your own fixes.
 
 ---
 
+"""
+
+# Kept adjacent to the findings fence on purpose: this header used to trail
+# FIX_REVIEW_CONTRACT, which left it orphaned ~40 lines before the findings
+# it labels (tmq#17 review P2).
+REVIEW_FINDINGS_HEADER = """\
 ## Review findings (fix these)
+
+Latest verdict: {result} sha={sha} — posted against PR head {head}.
 
 """
 
@@ -188,7 +196,7 @@ class PromptInput:
     branch: str
     gh_slug: str
     number: int
-    issue_type: str  # feature | fix | chore | review
+    issue_type: str  # feature | fix | chore | review | fix-review
     title: str
     tldr: str
 
@@ -251,23 +259,31 @@ def build_pr_prompt(p: PromptInput, pr: PrView, *, session_name: str) -> str:
 def build_fix_review_prompt(
     p: PromptInput,
     pr: PrView,
-    review_body: str,
+    verdict: Verdict,
     *,
     session_name: str,
 ) -> str:
     """Build a fix-review prompt: fix the P0/P1s from a FAIL verdict.
 
     The fixer is the author, so it gets the author marker contract plus
-    the verbatim review findings. ``session_name`` is accepted for
-    signature symmetry with the other builders; fixers do NOT self-close
-    (their session stays alive for the follow-up review, like a feature
-    dispatch).
+    the verbatim review findings. Only a FAIL whose ``sha`` matches the
+    PR head reaches here — the handler refuses PASS and stale verdicts
+    (tmq#17 review P1-2/P1-3) — so the prompt's premise is always true.
+    ``session_name`` is accepted for signature symmetry with the other
+    builders; fixers do NOT self-close (their session stays alive for the
+    follow-up review, like a feature dispatch).
     """
+    findings_header = REVIEW_FINDINGS_HEADER.format(
+        result=verdict.result,
+        sha=verdict.sha,
+        head=(pr.head_sha or "unknown")[:12],
+    )
     parts = [
         _header(p),
         FIX_REVIEW_CONTRACT,
         AGENTS_MARKER_CONTRACT,
-        "```markdown\n" + (review_body or "(no review body)") + "\n```\n",
+        findings_header,
+        "```markdown\n" + (verdict.body or "(no review body)") + "\n```\n",
         PR_BODY_AFTER_REVIEW,
         _pr_body(pr),
     ]
