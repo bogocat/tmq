@@ -275,7 +275,13 @@ def _build_dispatch_result(
             issue = gh.fetch_issue(entry.path, entry.gh, args.number)
         except gh.GhError as exc:
             raise TmQExternalError(f"issue fetch failed: {exc}") from exc
-        wt_res = wt.create(entry, args.number, issue.title, args.issue_type)
+        try:
+            wt_res = wt.create(entry, args.number, issue.title, args.issue_type)
+        except wt.WorktreeError as exc:
+            # The worktree layer refuses loudly when a stale checkout it does not
+            # own is in the way; surface that as an actionable user-facing error
+            # (with the remediation commands) instead of an internal traceback.
+            raise TmQCommandError(str(exc)) from exc
         pr = None  # type: ignore[assignment]
         issue_for_prompt = issue
     if pr is not None:
