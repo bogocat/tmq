@@ -160,6 +160,25 @@ def test_model_dash_prefix_guard(settings):
     assert "-model" in str(excinfo.value) or "expects a value" in str(excinfo.value)
 
 
+@mock.patch("tmq.gh.fetch_issue")
+@mock.patch("tmq.worktree.create")
+def test_dispatch_worktree_refusal_is_a_command_error(mock_wt, mock_fetch, settings):
+    """A refused worktree allocation surfaces as an actionable user error.
+
+    `worktree.create` raises WorktreeError when a stale checkout it does not own
+    blocks the dispatch; the operator must see the remediation hint, not an
+    internal-error traceback.
+    """
+    mock_fetch.return_value = _fake_issue("distillery", 245)
+    mock_wt.side_effect = handlers.wt.WorktreeError(
+        "/root/wt-distillery-245 already exists on branch 'feat/issue-245-bug' "
+        "but this dispatch needs 'fix/issue-245-bug'"
+    )
+    with pytest.raises(handlers.TmQCommandError) as excinfo:
+        handlers.handle_dispatch({"args": {"repo": "distillery", "issue": 245}}, settings=settings)
+    assert "already exists on branch" in str(excinfo.value)
+
+
 @mock.patch("tmq.gh.fetch_pr")
 @mock.patch("tmq.worktree.head_branch")
 def test_review_resolves_issue_to_pr(mock_wt, mock_fetch_pr, settings):
