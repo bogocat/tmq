@@ -78,9 +78,10 @@ then wait for a human to clarify on the GitHub issue thread.
 AGENTS_MARKER_CONTRACT = """\
 ## State contract (authors only)
 
-These markers are for feature/fix/chore dispatches — the agent that owns
-the change. Review dispatches never print them (tms#138); a reviewer's
-only machine-readable output is the verdict line in its PR comment.
+These markers are for author dispatches — feature / fix / chore /
+fix-review — the agent that owns the change. Review dispatches never print
+them (tms#138); a reviewer's only machine-readable output is the verdict
+line in its PR comment.
 
 Print exactly one of these lines at every transition:
 

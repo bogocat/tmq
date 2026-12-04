@@ -54,7 +54,7 @@ The plugin contributes five commands (host-prefixed as
 |--------------|--------------|
 | `dispatch`   | fetch issue, worktree, prompt, aoe add + start (or tmux fallback) |
 | `review`     | same as `dispatch` but with `--type review`, resolves issue→PR |
-| `fix_review` | dispatch the author on a PR's latest **FAIL** verdict (refuses PASS or a stale sha); `tmq fix-review <repo> <pr>` |
+| `fix_review` | dispatch the author on a PR's latest **FAIL** verdict — open PRs only, verdict sha must match the head, and the fixer gets a worktree proven to sit on that head (refuses otherwise); `tmq fix-review <repo> <pr>` |
 | `list_repos` | dump the 21-repo registry (path, gh slug, worktree policy) |
 | `status`     | runtime health + last 10 dispatch events |
 

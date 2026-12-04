@@ -11,7 +11,8 @@ from unittest import mock
 
 import pytest
 
-from tmq import handlers
+from tmq import gh, handlers
+from tmq import worktree as wt
 from tmq.gh import IssueView, PrView
 
 
@@ -248,19 +249,27 @@ def _fix_review_pr() -> PrView:
     )
 
 
-def _run_fix_review(settings, *, comments, pr=None):
+def _run_fix_review(settings, *, comments, pr=None, checkout=None, checkout_error=None):
     """Drive handle_fix_review with gh/worktree mocked; spawn + events mocked too."""
+    checkout = checkout or wt.WorktreeResult(cwd="/root/wt-tmq-17", branch="feat/pr-17")
+    checkout_patch = (
+        mock.patch("tmq.worktree.fix_review_checkout", side_effect=checkout_error)
+        if checkout_error is not None
+        else mock.patch("tmq.worktree.fix_review_checkout", return_value=checkout)
+    )
     with (
         mock.patch("tmq.gh.fetch_pr", return_value=pr or _fix_review_pr()),
         mock.patch("tmq.gh.fetch_pr_comments", return_value=comments),
-        mock.patch("tmq.worktree.head_branch", return_value=mock.Mock(cwd="/root/wt-tmq-17", branch="feat/pr-17")),
+        checkout_patch as mock_checkout,
         mock.patch("tmq.spawn.spawn") as mock_spawn,
         mock.patch("tmq.events.log_dispatch", return_value="uuid"),
     ):
         mock_spawn.side_effect = lambda req: mock.Mock(
             mode="tmux", prompt_path=str(req.prompt_path), installed_command=""
         )
-        return handlers.handle_fix_review({"args": {"repo": "tmq", "issue": 17}}, settings=settings)
+        reply = handlers.handle_fix_review({"args": {"repo": "tmq", "issue": 17}}, settings=settings)
+    reply["_checkout_calls"] = mock_checkout.call_args_list
+    return reply
 
 
 def test_fix_review_dispatches_author_on_current_head_fail(settings):
@@ -306,3 +315,104 @@ def test_fix_review_without_any_verdict_raises(settings):
     with pytest.raises(handlers.TmQCommandError) as excinfo:
         _run_fix_review(settings, comments=["just a normal comment"])
     assert "no review verdict" in str(excinfo.value)
+
+
+# ── fix-review round 2: PR state + provable checkout (tmq#17 review P1-A/P1-B) ──
+
+
+def _pr_with_state(state: str) -> PrView:
+    base = _fix_review_pr()
+    return PrView(
+        number=base.number,
+        title=base.title,
+        body=base.body,
+        url=base.url,
+        state=state,
+        base_ref=base.base_ref,
+        head_ref=base.head_ref,
+        head_sha=base.head_sha,
+    )
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED", "merged"])
+def test_fix_review_refuses_a_non_open_pr(settings, state):
+    """A dead branch is not fixable, whatever the verdict says (P1-A).
+
+    A merged PR keeps its last FAIL at its final head, so neither the PASS arm
+    nor the staleness arm catches it: bogocat/tower-fleet#262 was ACCEPTED by the
+    shipped code and would have dispatched a fixer against a dead branch.
+    """
+    with pytest.raises(handlers.TmQCommandError) as excinfo:
+        _run_fix_review(settings, comments=[_CURRENT_FAIL], pr=_pr_with_state(state))
+    message = str(excinfo.value)
+    assert state.upper() in message
+    assert "open PR" in message
+
+
+def test_fix_review_refuses_unknown_pr_state(settings):
+    """An unreadable state is unproven, not open — fail closed like the sha gate."""
+    with pytest.raises(handlers.TmQCommandError, match="UNKNOWN"):
+        _run_fix_review(settings, comments=[_CURRENT_FAIL], pr=_pr_with_state(""))
+
+
+def test_fix_review_asks_for_a_checkout_at_the_reviewed_head(settings):
+    """The fixer's cwd must be proven, not assumed (P1-B).
+
+    `head_branch()` reported the PR branch name over an unrelated checkout; a
+    write dispatch cannot run on a claim it has not proved, so the handler asks
+    for a checkout at the head_ref *and the reviewed sha*.
+    """
+    result = _run_fix_review(settings, comments=[_CURRENT_FAIL])
+    (args, kwargs) = result["_checkout_calls"][0]
+    entry, head_ref, pr_number, head_sha = args
+    assert entry.short == "tmq"
+    assert (head_ref, pr_number, head_sha) == ("feat/fix-review-dispatch-type", 17, _PR_HEAD)
+    assert kwargs == {}
+    assert result["cwd"] == "/root/wt-tmq-17"
+    assert result["branch"] == "feat/pr-17"
+
+
+def test_fix_review_surfaces_a_checkout_refusal_as_a_user_error(settings):
+    """A worktree refusal carries remediation; it must not escape as a traceback."""
+    with pytest.raises(handlers.TmQCommandError) as excinfo:
+        _run_fix_review(
+            settings,
+            comments=[_CURRENT_FAIL],
+            checkout_error=wt.WorktreeError("has a live session (aoe_x); refusing to become a second writer"),
+        )
+    assert "second writer" in str(excinfo.value)
+
+
+def test_fix_review_labels_the_dispatch_with_the_resolved_pr_number(settings):
+    """Dispatching by issue number must not mint a second session for the PR.
+
+    Otherwise `tmq fix-review tmq <issue>` and `tmq fix-review tmq <pr>` yield
+    `fix-review-tmq#<issue>` and `fix-review-tmq#<pr>` — two agents on one branch.
+    """
+    good_pr = _fix_review_pr()
+
+    def _fetch_pr(_path, _slug, number):
+        if number == good_pr.number:
+            return good_pr
+        raise gh.GhError(f"no pull request for #{number}")
+
+    with (
+        mock.patch("tmq.gh.fetch_pr", side_effect=_fetch_pr),
+        mock.patch("tmq.gh.resolve_pr_number", return_value=good_pr.number),
+        mock.patch("tmq.gh.fetch_pr_comments", return_value=[_CURRENT_FAIL]),
+        mock.patch(
+            "tmq.worktree.fix_review_checkout",
+            return_value=wt.WorktreeResult(cwd="/root/wt-tmq-17", branch=good_pr.head_ref),
+        ),
+        mock.patch("tmq.spawn.spawn") as mock_spawn,
+        mock.patch("tmq.events.log_dispatch", return_value="uuid") as mock_event,
+    ):
+        mock_spawn.side_effect = lambda req: mock.Mock(
+            mode="tmux", prompt_path=str(req.prompt_path), installed_command=""
+        )
+        reply = handlers.handle_fix_review({"args": {"repo": "tmq", "issue": 999}}, settings=settings)
+    assert reply["issue"] == good_pr.number, "dispatch result must name the PR, not the issue"
+    assert reply["session_name"] == "fix-review-tmq#17"
+    assert mock_event.call_args.kwargs["issue"] == good_pr.number, "the event row joins to the PR"
+    with open(reply["prompt_path"], encoding="utf-8") as fh:
+        assert "bogocat/tmq#17" in fh.read()

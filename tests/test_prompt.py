@@ -196,6 +196,19 @@ def test_marker_contract_marked_author_only():
     )
 
 
+def test_marker_contract_names_every_author_dispatch_type():
+    """The header must not contradict FIX_REVIEW_CONTRACT.
+
+    FIX_REVIEW_CONTRACT sits immediately above this block and tells the fixer to
+    print AGENT-STATE markers, while the header it introduces said the markers
+    were for "feature/fix/chore" and that "review dispatches never print them" —
+    a fix-review agent read both and had to pick (tmq#17 review round 2, P2).
+    """
+    header = prompt.AGENTS_MARKER_CONTRACT.split("Print exactly one", 1)[0]
+    assert "fix-review" in header, "fix-review is an author dispatch and prints AGENT-STATE markers"
+    assert "review" in header
+
+
 def test_fix_review_prompt_includes_review_and_author_contract():
     from tmq.gh import PrView, Verdict
 
