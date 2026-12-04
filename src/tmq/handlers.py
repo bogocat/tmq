@@ -48,7 +48,7 @@ ERR_EXTERNAL = -32002
 ERR_INTERNAL = -32603
 
 ALLOWED_AGENTS = {"cc", "pi", "oc"}
-ALLOWED_TYPES = {"feature", "fix", "chore", "review"}
+ALLOWED_TYPES = {"feature", "fix", "chore", "review", "fix-review"}
 
 
 class TmQCommandError(Exception):
@@ -70,7 +70,7 @@ class DispatchResult:
     repo: str
     issue: int
     agent: str
-    type: str  # "feature" | "fix" | "chore" | "review"
+    type: str  # "feature" | "fix" | "chore" | "review" | "fix-review"
     provider: str
     model: str
 
@@ -199,6 +199,96 @@ def _check_reviewer_overlap(model: str) -> None:
         )
 
 
+def _resolve_pr(entry: RepoEntry, number: int) -> gh.PrView:
+    """Fetch a PR, falling back to issue→PR resolution (tms#10 review P1)."""
+    try:
+        return gh.fetch_pr(entry.path, entry.gh, number)
+    except gh.GhError as exc:
+        try:
+            pr_number = gh.resolve_pr_number(entry.path, entry.gh, number)
+        except gh.GhError:
+            raise TmQExternalError(f"issue/PR lookup failed: {exc}") from exc
+        return gh.fetch_pr(entry.path, entry.gh, pr_number)
+
+
+def _require_fixable_verdict(slug: str, pr: gh.PrView, verdict: gh.Verdict | None) -> gh.Verdict:
+    """Gate a fix-review on an open PR and a FAIL verdict that reviewed its head.
+
+    The command's contract is "fix the P0/P1s from a FAIL verdict". Every
+    weaker state is a silent failure, not a convenience (tmq#17 review
+    round 1 P1-2/P1-3, round 2 P1-A):
+
+    - merged/closed PR: the branch is dead, so there is nothing to fix. This
+      arm matters because a merged PR *keeps* its last FAIL at its final head
+      with a matching sha, so neither the PASS arm nor the staleness arm
+      catches it — bogocat/tower-fleet#262 was accepted by the shipped code.
+      A poller replaying FAIL verdicts (`tms events scan-reviews`) hits this
+      constantly, since PRs merge after they are reviewed.
+    - PASS: there is nothing to fix, so the dispatched agent would invent
+      work on a green PR — reachable by hand and by any operator/tms race
+      against a fresh re-review.
+    - stale FAIL: the findings may already be resolved; handing them to a
+      fixer produces edits against code that moved.
+
+    An unreadable PR state is unproven, not open: fail closed, like the sha arm.
+    """
+    where = f"{slug}#{pr.number}"
+    state = (pr.state or "").strip().upper()
+    if state != "OPEN":
+        raise TmQCommandError(
+            f"{where} is {state or 'UNKNOWN'}; `tmq fix-review` only dispatches on an open PR — "
+            f"a merged or closed PR has no branch to fix"
+        )
+    if verdict is None:
+        raise TmQCommandError(
+            f"no review verdict found on {where}; nothing to fix — did a review post a <<REVIEW-VERDICT>> line?"
+        )
+    if verdict.result != "FAIL":
+        raise TmQCommandError(
+            f"latest verdict on {where} is {verdict.result} (sha={verdict.sha or 'missing'}); "
+            f"nothing to fix — `tmq fix-review` only acts on a FAIL verdict"
+        )
+    if not verdict.sha:
+        raise TmQCommandError(
+            f"latest FAIL verdict on {where} has no sha= field; cannot prove it reviewed the "
+            f"current head ({pr.head_sha or 'unknown'}) — re-run the review against this head"
+        )
+    if not verdict.matches_head(pr.head_sha):
+        raise TmQCommandError(
+            f"latest FAIL verdict on {where} is stale: verdict sha={verdict.sha}, PR head="
+            f"{pr.head_sha or 'unknown'}; re-review the current head before fixing (or fix the "
+            f"findings by hand if they still apply)"
+        )
+    return verdict
+
+
+def _pr_dispatch_context(
+    args: DispatchArgs,
+    entry: RepoEntry,
+) -> tuple[gh.PrView, wt.WorktreeResult, int, gh.Verdict | None]:
+    """Resolve the PR, the checkout the agent writes in, and the dispatch label.
+
+    Shared by the two PR-shaped dispatch types. ``review`` is read-only, so it
+    reuses whatever tree already holds the PR branch (:func:`worktree.head_branch`).
+    ``fix-review`` writes and pushes, so it demands a checkout proven to sit on
+    the reviewed head, and is labelled with the **PR** number rather than the
+    issue number it may have been resolved from — otherwise the same PR minted
+    two sessions on one branch (tmq#17 review round 2, P1-B / P2).
+    """
+    pr = _resolve_pr(entry, args.number)
+    verdict: gh.Verdict | None = None
+    label = args.number
+    if args.issue_type != "fix-review":
+        return pr, wt.head_branch(entry, pr.head_ref), label, verdict
+    comments = gh.fetch_pr_comments(entry.path, entry.gh, pr.number)
+    verdict = _require_fixable_verdict(entry.gh, pr, gh.latest_verdict(comments))
+    try:
+        wt_res = wt.fix_review_checkout(entry, pr.head_ref, pr.number, pr.head_sha)
+    except wt.WorktreeError as exc:
+        raise TmQCommandError(str(exc)) from exc
+    return pr, wt_res, pr.number, verdict
+
+
 def _build_dispatch_result(
     *,
     args: DispatchArgs,
@@ -213,19 +303,9 @@ def _build_dispatch_result(
     _validate_type(args.issue_type)
     repos = load_registry(settings.registry_path)
     entry = get_repo(repos, args.repo)
-    # Fetch issue JSON; PR review path is handled separately below so we
-    # keep dispatch short.
-    if args.issue_type == "review":
-        # Resolve issue -> PR if necessary (tms#10 review P1).
-        try:
-            pr = gh.fetch_pr(entry.path, entry.gh, args.number)
-        except gh.GhError as exc:
-            try:
-                args_number_pr = gh.resolve_pr_number(entry.path, entry.gh, args.number)
-            except gh.GhError:
-                raise TmQExternalError(f"issue/PR lookup failed: {exc}") from exc
-            pr = gh.fetch_pr(entry.path, entry.gh, args_number_pr)
-        wt_res = wt.head_branch(entry, pr.head_ref)
+    review_verdict = None
+    if args.issue_type in {"review", "fix-review"}:
+        pr, wt_res, dispatch_number, review_verdict = _pr_dispatch_context(args, entry)
         issue_for_prompt = None
     else:
         try:
@@ -241,6 +321,7 @@ def _build_dispatch_result(
             raise TmQCommandError(str(exc)) from exc
         pr = None  # type: ignore[assignment]
         issue_for_prompt = issue
+        dispatch_number = args.number
     if pr is not None:
         title = pr.title
         body_for_prompt = prompt_mod.summarize(pr.body, lines=4)
@@ -253,7 +334,7 @@ def _build_dispatch_result(
         cwd=wt_res.cwd,
         branch=wt_res.branch,
         gh_slug=entry.gh,
-        number=args.number,
+        number=dispatch_number,
         issue_type=args.issue_type,
         title=title,
         tldr=body_for_prompt,
@@ -262,11 +343,15 @@ def _build_dispatch_result(
     # interpolates it into the self-close teardown step (tms#138).
     session_name = spawn.session_name_for(
         repo_short=args.repo,
-        number=args.number,
+        number=dispatch_number,
         issue_type=args.issue_type,
         agent=args.agent,
     )
-    if pr is not None:
+    if pr is not None and args.issue_type == "fix-review":
+        if review_verdict is None:  # pragma: no cover - the gate above always returns one
+            raise TmQExternalError("unreachable: fix-review prompt build without a verdict")
+        body = prompt_mod.build_fix_review_prompt(prompt_input, pr, review_verdict, session_name=session_name)
+    elif pr is not None:
         body = prompt_mod.build_pr_prompt(prompt_input, pr, session_name=session_name)
     else:
         body = prompt_mod.build_issue_prompt(prompt_input, issue_for_prompt)  # type: ignore[arg-type]
@@ -282,7 +367,7 @@ def _build_dispatch_result(
             prompt_path=str(prompt_path),
             event_uuid="",  # filled after spawn logs
             repo=args.repo,
-            issue=args.number,
+            issue=dispatch_number,
             agent=args.agent,
             type=args.issue_type,
             provider=args.provider or settings.pi_provider,
@@ -321,7 +406,7 @@ def _spawn_with_event(
         try:
             event_uuid = events.log_dispatch_failed(
                 repo=args.repo,
-                issue=args.number,
+                issue=result.issue,
                 agent=args.agent,
                 provider=result.provider,
                 model=result.model,
@@ -359,7 +444,7 @@ def _spawn_with_event(
     try:
         event_uuid = events.log_dispatch(
             repo=args.repo,
-            issue=args.number,
+            issue=result.issue,
             agent=args.agent,
             provider=result.provider,
             model=result.model,
@@ -410,6 +495,12 @@ def handle_review(params: dict[str, Any], *, settings: Settings) -> dict[str, An
     return handle_dispatch({"args": raw}, settings=settings)
 
 
+def handle_fix_review(params: dict[str, Any], *, settings: Settings) -> dict[str, Any]:
+    raw = dict(params.get("args") or {})
+    raw["type"] = "fix-review"
+    return handle_dispatch({"args": raw}, settings=settings)
+
+
 def handle_list_repos(params: dict[str, Any], *, settings: Settings) -> dict[str, Any]:
     repos = load_registry(settings.registry_path)
     fmt = str((params.get("args") or {}).get("format", "human"))
@@ -445,6 +536,10 @@ def handle_status(params: dict[str, Any], *, settings: Settings) -> dict[str, An
 HANDLERS: dict[str, Any] = {
     "dispatch": handle_dispatch,
     "review": handle_review,
+    # Manifest command id is `fix_review` (underscore, like list_repos); the
+    # dashed alias keeps a `...fix-review` RPC method resolving too.
+    "fix_review": handle_fix_review,
+    "fix-review": handle_fix_review,
     "list_repos": handle_list_repos,
     "status": handle_status,
 }

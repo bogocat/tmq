@@ -194,3 +194,69 @@ def test_marker_contract_marked_author_only():
     assert "author" in prompt.AGENTS_MARKER_CONTRACT.lower(), (
         "AGENTS_MARKER_CONTRACT must state it applies to authors only"
     )
+
+
+def test_marker_contract_names_every_author_dispatch_type():
+    """The header must not contradict FIX_REVIEW_CONTRACT.
+
+    FIX_REVIEW_CONTRACT sits immediately above this block and tells the fixer to
+    print AGENT-STATE markers, while the header it introduces said the markers
+    were for "feature/fix/chore" and that "review dispatches never print them" —
+    a fix-review agent read both and had to pick (tmq#17 review round 2, P2).
+    """
+    header = prompt.AGENTS_MARKER_CONTRACT.split("Print exactly one", 1)[0]
+    assert "fix-review" in header, "fix-review is an author dispatch and prints AGENT-STATE markers"
+    assert "review" in header
+
+
+def test_fix_review_prompt_includes_review_and_author_contract():
+    from tmq.gh import PrView, Verdict
+
+    pr = PrView(
+        number=262,
+        title="PgBouncer manifests",
+        body="PR body text",
+        url="https://github.com/bogocat/tower-fleet/pull/262",
+        state="OPEN",
+        base_ref="main",
+        head_ref="feat/issue-261-pgbouncer",
+        head_sha="abcdef1234567890abcdef1234567890abcdef12",
+    )
+    review = "## P0\n### 1. image tag 404\n<<REVIEW-VERDICT: FAIL sha=abcdef1 p0=7 p1=2 rounds=1 panel=claude-opus-5>>"
+    verdict = Verdict(result="FAIL", sha="abcdef1", body=review)
+    out = prompt.build_fix_review_prompt(_prompt_input(), pr, verdict, session_name="fix-review-tower-fleet#262")
+    assert "Fix-review contract" in out
+    assert review in out, "review body must be embedded verbatim"
+    assert prompt.AGENTS_MARKER_CONTRACT in out, "fixer is the author and needs the marker contract"
+    assert "PR body (for context)" in out
+    assert "aoe rm" not in out, "fixer must NOT self-close (session stays alive for re-review)"
+
+
+def test_fix_review_prompt_labels_findings_immediately():
+    """The `## Review findings` header must directly label the findings fence.
+
+    It used to trail FIX_REVIEW_CONTRACT, so the agent read the author marker
+    contract and ~40 lines of instructions before the unlabelled findings —
+    tmq#17 review P2.
+    """
+    from tmq.gh import PrView, Verdict
+
+    pr = PrView(
+        number=262,
+        title="PgBouncer manifests",
+        body="PR body text",
+        url="https://github.com/bogocat/tower-fleet/pull/262",
+        state="OPEN",
+        base_ref="main",
+        head_ref="feat/issue-261-pgbouncer",
+        head_sha="abcdef1234567890abcdef1234567890abcdef12",
+    )
+    review = "## P0\n### 1. image tag 404"
+    verdict = Verdict(result="FAIL", sha="abcdef1", body=review)
+    out = prompt.build_fix_review_prompt(_prompt_input(), pr, verdict, session_name="fix-review-tower-fleet#262")
+    header_idx = out.rindex("## Review findings")
+    fence_idx = out.index("```markdown", header_idx)
+    between = out[header_idx:fence_idx]
+    assert "AGENTS_MARKER_CONTRACT" not in between
+    assert "## State contract" not in between, "the findings header must not be orphaned by other sections"
+    assert review in out[fence_idx:], "the findings body follows its header"

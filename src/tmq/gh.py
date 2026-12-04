@@ -15,6 +15,7 @@ number.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -32,6 +33,27 @@ def _gh(args: list[str], *, cwd: str | None = None, timeout: float = 30.0) -> di
     inherits stdout only; we redirect stderr to capture so a quota error or
     auth hint can be echoed to the user.
     """
+    payload = _parse_json(_gh_raw(args, cwd=cwd, timeout=timeout), args)
+    if not isinstance(payload, dict):
+        raise GhError(f"`gh {' '.join(args)}` returned non-object JSON: {type(payload).__name__}")
+    return payload
+
+
+def _parse_json(stdout: str, args: list[str]) -> Any:
+    """Parse one gh JSON document, turning malformed output into a GhError."""
+    try:
+        return json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise GhError(f"`gh {' '.join(args)}` returned non-JSON: {stdout[:200]!r}") from exc
+
+
+def _gh_raw(args: list[str], *, cwd: str | None = None, timeout: float = 30.0) -> str:
+    """Run `gh <args>` and return stdout verbatim; failures raise GhError.
+
+    The `--json <fields>` endpoints all answer with one object, which :func:`_gh`
+    parses. `gh api --paginate` does not: it emits one JSON document per page, so
+    the comment reader needs the raw text plus its own line-oriented parsing.
+    """
     try:
         proc = subprocess.run(
             ["gh", *args],
@@ -48,13 +70,7 @@ def _gh(args: list[str], *, cwd: str | None = None, timeout: float = 30.0) -> di
     if proc.returncode != 0:
         snippet = proc.stderr.strip().splitlines()[:3]
         raise GhError(f"`gh {' '.join(args)}` exited {proc.returncode}: {' | '.join(snippet) or proc.stdout[:200]!r}")
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise GhError(f"`gh {' '.join(args)}` returned non-JSON: {proc.stdout[:200]!r}") from exc
-    if not isinstance(payload, dict):
-        raise GhError(f"`gh {' '.join(args)}` returned non-object JSON: {type(payload).__name__}")
-    return payload
+    return proc.stdout
 
 
 @dataclass(frozen=True)
@@ -137,6 +153,9 @@ class PrView:
     state: str
     base_ref: str
     head_ref: str
+    # Current head commit. Carried so the fix-review dispatch can prove the
+    # verdict it is about to fix describes *this* tree (tmq#17 review P1-3).
+    head_sha: str = ""
 
     @classmethod
     def from_json(cls, raw: dict[str, Any]) -> PrView:
@@ -150,11 +169,13 @@ class PrView:
             state=str(raw.get("state") or ""),
             base_ref=str(base),
             head_ref=str(head),
+            head_sha=str(raw.get("headRefOid") or ""),
         )
 
 
 def fetch_pr(cwd: str, gh_slug: str, number: int) -> PrView:
-    """`gh pr view --json number,title,body,url,state,baseRefName,headRefName`."""
+    """`gh pr view --json number,title,body,url,state,baseRefName,headRefName,headRefOid`."""
+    fields = "number,title,body,url,state,baseRefName,headRefName,headRefOid"
     try:
         payload = _gh(
             [
@@ -162,7 +183,7 @@ def fetch_pr(cwd: str, gh_slug: str, number: int) -> PrView:
                 "view",
                 str(number),
                 "--json",
-                "number,title,body,url,state,baseRefName,headRefName",
+                fields,
             ],
             cwd=cwd,
         )
@@ -175,11 +196,125 @@ def fetch_pr(cwd: str, gh_slug: str, number: int) -> PrView:
                 "view",
                 str(number),
                 "--json",
-                "number,title,body,url,state,baseRefName,headRefName",
+                fields,
             ],
             timeout=30.0,
         )
     return PrView.from_json(payload)
+
+
+def fetch_pr_comments(cwd: str, gh_slug: str, number: int) -> list[str]:
+    """Every conversation comment on a PR, in posted order (all pages).
+
+    Used by the fix-review dispatch to locate the latest reviewer verdict
+    (a comment carrying a ``<<REVIEW-VERDICT: ...>>`` line) so the fixing
+    agent is pointed at the exact P0/P1 findings it must resolve.
+
+    Reads through `gh api --paginate` rather than `gh pr view --json comments`,
+    because the review→fix→re-review loop this feeds is exactly the long-thread
+    case where a single page drops the newest verdict — and the `verdict-gate`
+    workflow already paginates, so both sides must see the same thread to agree
+    on which verdict is current (tmq#17 review round 2, P2). `--jq` re-encodes
+    each body as one JSON string per line, which survives page boundaries and
+    bodies containing newlines.
+    """
+    raw = _gh_raw(
+        [
+            "api",
+            "--paginate",
+            f"repos/{gh_slug}/issues/{number}/comments?per_page=100",
+            "--jq",
+            ".[].body | @json",
+        ],
+        cwd=cwd,
+    )
+    bodies: list[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            body = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise GhError(f"gh api --paginate returned a non-JSON line: {line[:120]!r}") from exc
+        if isinstance(body, str) and body:
+            bodies.append(body)
+    return bodies
+
+
+_VERDICT_RE = re.compile(r"<<REVIEW-VERDICT:\s*(PASS|FAIL)(?P<rest>[^>]*)>>")
+_VERDICT_SHA_RE = re.compile(r"\bsha=([0-9a-fA-F]{7,40})\b")
+
+
+def sha_matches(a: str, b: str) -> bool:
+    """True when two commit shas denote the same commit.
+
+    The verdict contract allows a short (7-char) sha while `gh` reports a full
+    40-char one, so compare prefixes in either direction rather than demanding
+    equality. An empty sha never matches: an unknown commit cannot be *proven*
+    equal to anything (ADR-003 — absence of evidence is not a positive claim).
+
+    One implementation, two gates: the fix-review verdict check
+    (:meth:`Verdict.matches_head`) and the checkout proof in
+    ``worktree.fix_review_checkout``. If they compared shas differently they
+    could disagree about the same pair, which is how a fixer ends up editing a
+    tree the review never read.
+    """
+    left = (a or "").lower()
+    right = (b or "").lower()
+    if not left or not right:
+        return False
+    return left.startswith(right) or right.startswith(left)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """A parsed `<<REVIEW-VERDICT: ...>>` line plus the comment that carried it.
+
+    ``result`` and ``sha`` are the two fields the dispatcher must actually act
+    on: a PASS means there is nothing to fix, and a stale sha means the
+    findings may already be resolved (tmq#17 review P1-2 / P1-3).
+    """
+
+    result: str  # "PASS" | "FAIL"
+    sha: str  # the verdict's `sha=` field; "" when the line omitted it
+    body: str  # the full comment body, verbatim
+
+    def matches_head(self, head_sha: str) -> bool:
+        """True when this verdict reviewed the PR's current head commit.
+
+        The verdict contract allows a short (7-char) sha, so this delegates to
+        :func:`sha_matches` (same rule the worktree checkout proof uses).
+        An unknown head (empty) can never be proven current.
+        """
+        return sha_matches(self.sha, head_sha)
+
+
+def latest_verdict(comments: list[str]) -> Verdict | None:
+    """Return the most recent comment carrying a verdict line, parsed.
+
+    Reviews post their verdict as a PR comment ending in
+    ``<<REVIEW-VERDICT: PASS|FAIL sha=... ...>>`` (see tmq/prompt.py). The
+    most recent such comment is the authoritative state for a fix-review.
+
+    Within that comment the **last** verdict line wins, matching `verdict-gate`
+    (``grep -oE … | tail -1``). Taking the first match instead made tmq and the
+    merge gate disagree on any comment that quotes the contract template: the
+    gate read FAIL while tmq read PASS (tmq#17 review round 2, P2). The gate
+    decides merges, so tmq must adopt its rule.
+    """
+    for body in reversed(comments):
+        matches = list(_VERDICT_RE.finditer(body))
+        if not matches:
+            continue
+        match = matches[-1]
+        sha_match = _VERDICT_SHA_RE.search(match.group("rest"))
+        return Verdict(
+            result=match.group(1),
+            sha=sha_match.group(1) if sha_match else "",
+            body=body,
+        )
+    return None
 
 
 def resolve_pr_number(cwd: str, gh_slug: str, issue_number: int) -> int:
@@ -192,8 +327,6 @@ def resolve_pr_number(cwd: str, gh_slug: str, issue_number: int) -> int:
     resolves, raises GhError — the bash predecessor used the same signal
     (a non-zero `gh` with no PR found) to abort the dispatch.
     """
-    import re
-
     issue = fetch_issue(cwd, gh_slug, issue_number)
     # `gh pr list --search` over the body would be a heavier hammer — only use
     # it if the body scan misses and the issue has a closing keyword.
@@ -240,10 +373,8 @@ def slugify(text: str) -> str:
     naming in spawn.py so the 1.x callers find the same session they would
     have under the bash tool.
     """
-    import re as _re
-
     lowered = text.lower()
-    out = _re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
+    out = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
     return out or "x"
 
 

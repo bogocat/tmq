@@ -282,3 +282,175 @@ def test_branch_name_type_prefix():
     # prefix is ``feat`` so legacy callers keep working. ``review`` never gets
     # here at all — create() returns in-place before naming a branch.
     assert wt._branch_name(245, "Anything", "unknown") == "feat/issue-245-anything"
+
+
+# ── fix-review checkout (tmq#17 review round 2, P1-B) ──────────────────────
+#
+# `tmq review` is read-only and tolerates a main checkout whose branch is not the
+# reported one. `tmq fix-review` is a *write* dispatch — the agent commits and
+# pushes — so the "Branch: <head_ref>" line in its prompt must describe the tree
+# it actually runs in, and that tree must be the commit the reviewer read.
+
+PR_REF = "feat/pr-17"
+PR_SHA = "da16cd5c08ad4838441cd98c922035078cfceb4c"
+OLD_SHA = "23b03fc536664f5864991030c0d6921590f6ddb5"
+WT_17 = "/root/wt-distillery-17"
+FETCH_PR = ("git", "fetch", "--quiet", "origin", PR_REF)
+LOCAL_PR_REF = ("git", "rev-parse", "--verify", "--quiet", "refs/heads/feat/pr-17")
+REMOTE_PR_REF = ("git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/feat/pr-17")
+HEAD_17 = ("git", "-C", WT_17, "rev-parse", "HEAD")
+PR_PORCELAIN = f"worktree {WT_17}\nHEAD {PR_SHA}\nbranch refs/heads/{PR_REF}\n"
+
+
+@pytest.fixture(autouse=True)
+def no_live_sessions():
+    """Pin the live-session probe so this host's tmux sessions never leak in.
+
+    The probe reads real `tmux list-sessions` output; without this, a developer
+    machine with a session parked in one of these fixture paths would flip the
+    result of the reuse tests.
+    """
+    with mock.patch.object(wt, "_tmux_pane_paths", return_value=[]) as patched:
+        yield patched
+
+
+def test_fix_review_materializes_the_pr_branch(repo_entry):
+    """Nothing holds the PR branch -> allocate one at /root/wt-<short>-<pr>.
+
+    Author worktrees are GC'd at session close, so "not checked out anywhere"
+    is the normal case for a fix-review, not the edge case.
+    """
+    git = FakeGit(_fresh_repo({REMOTE_PR_REF: "abc", HEAD_17: PR_SHA}))
+    with mock.patch.object(wt, "_run", side_effect=git), _isdir_for():
+        result = wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    assert (result.cwd, result.branch) == (WT_17, PR_REF)
+    assert result.is_worktree
+    assert git.ran("git", "fetch") == [["git", "fetch", "--quiet", "origin", PR_REF]]
+    assert git.ran("git", "worktree", "add") == [
+        ["git", "worktree", "add", "--track", "-b", PR_REF, WT_17, f"origin/{PR_REF}"]
+    ]
+
+
+def test_fix_review_reuses_a_worktree_at_the_reviewed_head(repo_entry):
+    """An existing checkout *at the reviewed commit* is handed straight back."""
+    git = FakeGit(_fresh_repo({PORCELAIN: PR_PORCELAIN, HEAD_17: PR_SHA}))
+    with mock.patch.object(wt, "_run", side_effect=git), _isdir_for():
+        result = wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    assert (result.cwd, result.branch) == (WT_17, PR_REF)
+    assert git.ran("git", "worktree", "add") == []
+
+
+def test_fix_review_refuses_a_worktree_with_a_live_session(repo_entry, no_live_sessions):
+    """Never become a second writer in a live author/reviewer session's tree."""
+    no_live_sessions.return_value = [("aoe_review-tmq_17_02873d08", WT_17)]
+    git = FakeGit(_fresh_repo({PORCELAIN: PR_PORCELAIN, HEAD_17: PR_SHA}))
+    with (
+        mock.patch.object(wt, "_run", side_effect=git),
+        _isdir_for(),
+        pytest.raises(wt.WorktreeError) as excinfo,
+    ):
+        wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    message = str(excinfo.value)
+    assert "live session" in message
+    assert "aoe_review-tmq_17_02873d08" in message
+    assert git.ran("git", "worktree", "add") == []
+
+
+def test_fix_review_refuses_a_worktree_behind_the_reviewed_head(repo_entry):
+    """Right branch, wrong commit — the live shape of this bug.
+
+    On the box this was written on, `feat/fix-review-dispatch-type` is checked
+    out at /root/bogocat-tmq two commits *behind* the head the review read. The
+    old `head_branch()` reuse handed back that tree while the prompt claimed the
+    reviewed head, so the fixer edited code the findings never described.
+    """
+    git = FakeGit(_fresh_repo({PORCELAIN: PR_PORCELAIN, HEAD_17: OLD_SHA}))
+    with (
+        mock.patch.object(wt, "_run", side_effect=git),
+        _isdir_for(),
+        pytest.raises(wt.WorktreeError) as excinfo,
+    ):
+        wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    message = str(excinfo.value)
+    assert OLD_SHA[:12] in message
+    assert PR_SHA[:12] in message
+    assert "merge --ff-only" in message, "the error must carry the remediation"
+    assert git.ran("git", "-C", WT_17, "reset") == [], "never move a tree tmq does not own"
+    assert git.ran("git", "-C", WT_17, "checkout") == []
+
+
+def test_fix_review_resumes_an_existing_local_branch(repo_entry):
+    """A local branch (author pushed, worktree gone) is resumed, not -B-reset."""
+    git = FakeGit(_fresh_repo({LOCAL_PR_REF: "abc", HEAD_17: PR_SHA}))
+    with mock.patch.object(wt, "_run", side_effect=git), _isdir_for():
+        result = wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    assert result.branch == PR_REF
+    assert git.ran("git", "worktree", "add") == [["git", "worktree", "add", WT_17, PR_REF]]
+    assert git.ran("git", "fetch") == [], "an existing local branch needs no fetch to resume"
+
+
+def test_fix_review_refuses_when_the_branch_is_unfetchable(repo_entry):
+    """Offline / branch deleted: refuse loudly instead of guessing."""
+    git = FakeGit(_fresh_repo(), fail_on=[FETCH_PR])
+    with (
+        mock.patch.object(wt, "_run", side_effect=git),
+        _isdir_for(),
+        pytest.raises(wt.WorktreeError) as excinfo,
+    ):
+        wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    assert "cannot fetch" in str(excinfo.value)
+    assert git.ran("git", "worktree", "add") == []
+
+
+def test_fix_review_refuses_when_fetched_branch_still_missing(repo_entry):
+    """Fetch succeeds but produced no origin ref (typo'd / deleted branch)."""
+    git = FakeGit(_fresh_repo())
+    with (
+        mock.patch.object(wt, "_run", side_effect=git),
+        _isdir_for(),
+        pytest.raises(wt.WorktreeError, match="exists neither locally"),
+    ):
+        wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    assert git.ran("git", "worktree", "add") == []
+
+
+def test_fix_review_never_falls_back_to_the_main_checkout(repo_entry):
+    """`create()` degrades to in-place when worktree-add fails; this must not."""
+    git = FakeGit(_fresh_repo({REMOTE_PR_REF: "abc"}), fail_on=[("git", "worktree", "add")])
+    with (
+        mock.patch.object(wt, "_run", side_effect=git),
+        _isdir_for(),
+        pytest.raises(wt.WorktreeError) as excinfo,
+    ):
+        wt.fix_review_checkout(repo_entry, PR_REF, 17, PR_SHA)
+    assert WT_17 in str(excinfo.value)
+
+
+def test_fix_review_non_worktree_repo_refuses_with_the_command(tmp_path):
+    """In-place repos cannot prove the branch either, so they get told how."""
+    (tmp_path / ".git").mkdir()
+    repo = RepoEntry(short="palimpsest", path=str(tmp_path), gh="bogocat/palimpsest", worktree=False)
+    git = FakeGit(_fresh_repo())
+    with (
+        mock.patch.object(wt, "_run", side_effect=git),
+        _isdir_for(),
+        pytest.raises(wt.WorktreeError) as excinfo,
+    ):
+        wt.fix_review_checkout(repo, PR_REF, 17, PR_SHA)
+    message = str(excinfo.value)
+    assert "registered as in-place" in message
+    assert f"git -C {tmp_path} fetch origin {PR_REF}" in message
+    assert f"git -C {tmp_path} worktree add /root/wt-palimpsest-17 {PR_REF}" in message
+
+
+def test_live_session_probe_is_path_aware(no_live_sessions):
+    """A pane in a subdirectory counts; a sibling path with the same prefix must not."""
+    no_live_sessions.return_value = [("aoe_x", f"{WT_17}/src/tmq")]
+    assert wt._live_session_in(WT_17) == "aoe_x"
+    assert wt._live_session_in("/root/wt-distillery-170") is None
+
+
+def test_live_session_probe_survives_missing_tmux():
+    """No tmux on PATH is not a dispatch failure — the probe is fail-open."""
+    with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+        assert wt._tmux_pane_paths() == []

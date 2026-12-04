@@ -68,7 +68,7 @@ capabilities = [
 # ── Commands ────────────────────────────────────────────────────────────────────
 #
 # The host namespacing is `plugin.bogocat.tmq.<id>`. Worker dispatch dispatches
-# on the trailing segment, so all four map cleanly regardless of host prefix.
+# on the trailing segment, so all five map cleanly regardless of host prefix.
 
 # Launches the issue-to-agent pipeline: fetch issue, worktree, prompt,
 # aoe add + session start (or tmux fallback), event-log a row.
@@ -85,6 +85,16 @@ description = "Spawn a coding agent on a GitHub issue (or PR review)."
 id = "review"
 title = "tmq: review"
 description = "Spawn a code-review agent on a pull request (issues resolve to linked PRs)."
+
+# Convenience entry point equivalent to `tmq fix-review <repo> <pr>` /
+# `tmq fixreview <repo> <pr>`. Reads the PR's latest <<REVIEW-VERDICT>>
+# comment and REFUSES unless it is a FAIL whose sha matches the PR head
+# (tmq#17 review P1-2/P1-3), then dispatches an author-mode fixer on the PR's
+# own branch with the findings embedded.
+[[commands]]
+id = "fix_review"
+title = "tmq: fix review"
+description = "Spawn the author on a PR's FAIL-verdict findings (refuses PASS or stale verdicts)."
 
 # Lists every repo the plugin knows how to dispatch to -- sourced from the
 # JSON registry (a setting), not a hardcoded list. The 24 repos from
