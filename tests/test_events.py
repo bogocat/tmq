@@ -201,3 +201,66 @@ class TestLogDispatchFailedProviderResolution:
                 params = _last_insert_params(cursor)
                 assert params[7] == "zai"
                 assert params[8] == "glm-5.2"
+
+
+class TestEventReads:
+    """Read paths: recent_events + dispatch_history (tmq#27 fixed the WHERE)."""
+
+    def _mock_read(self, mock_connect, rows):
+        mock_conn = MagicMock()
+        mock_cursor = MagicMock()
+        mock_conn.__enter__.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+        mock_cursor.fetchall.return_value = rows
+        mock_connect.return_value = mock_conn
+        return mock_cursor
+
+    def test_recent_events_repo_filter_places_where_before_order_by(self):
+        """`WHERE` appended after `LIMIT` was a syntax error on every repo query."""
+        with patch("psycopg2.connect") as mock_connect:
+            cursor = self._mock_read(mock_connect, [])
+            from tmq.events import recent_events
+
+            recent_events(repo="distillery", limit=5)
+            sql, params = cursor.execute.call_args[0]
+        assert "WHERE repo = %s" in sql
+        assert sql.index("WHERE") < sql.index("ORDER BY") < sql.index("LIMIT")
+        assert params == ("distillery", 5)
+
+    def test_recent_events_without_repo_has_no_where(self):
+        with patch("psycopg2.connect") as mock_connect:
+            cursor = self._mock_read(mock_connect, [])
+            from tmq.events import recent_events
+
+            recent_events(limit=7)
+            sql, params = cursor.execute.call_args[0]
+        assert "WHERE" not in sql
+        assert params == (7,)
+
+    def test_dispatch_history_filters_event_type_repo_issue(self):
+        payload = '{"session": "feat-distillery#1011", "model": "k3.1-pro"}'
+        with patch("psycopg2.connect") as mock_connect:
+            cursor = self._mock_read(mock_connect, [("id-1", "2026-12-16T13:37:05+00:00", payload)])
+            from tmq.events import dispatch_history
+
+            rows = dispatch_history(repo="distillery", issue=1011, limit=3)
+            sql, params = cursor.execute.call_args[0]
+        assert "event_type = %s" in sql
+        assert "repo = %s" in sql
+        assert "issue = %s" in sql
+        assert params == ("dispatch", "distillery", 1011, 3)
+        assert rows == [
+            {
+                "id": "id-1",
+                "created_at": "2026-12-16T13:37:05+00:00",
+                "session": "feat-distillery#1011",
+                "model": "k3.1-pro",
+            }
+        ]
+
+    def test_dispatch_history_zero_limit_skips_the_db(self):
+        with patch("psycopg2.connect") as mock_connect:
+            from tmq.events import dispatch_history
+
+            assert dispatch_history(repo="distillery", issue=1011, limit=0) == []
+        mock_connect.assert_not_called()

@@ -303,20 +303,10 @@ def log_dispatch_failed(
     )
 
 
-def recent_events(*, limit: int = 10, dsn: str = "", repo: str | None = None) -> list[dict[str, Any]]:
-    """Read the most recent `limit` events from the table.
-
-    Used by `tmq status` and the pane UI to show "what just happened".
-    Returns the parsed ``payload`` JSON for each row, plus the
-    ``id`` and ``created_at`` for stable ordering.
-    """
+def _read_rows(sql: str, args: tuple[Any, ...], dsn: str) -> list[dict[str, Any]]:
+    """Run a SELECT over ``tms_review.events`` and decode the payload column."""
     import psycopg2
 
-    sql = "SELECT id, created_at, payload FROM tms_review.events ORDER BY created_at DESC LIMIT %s"
-    args: tuple[Any, ...] = (limit,)
-    if repo:
-        sql += " WHERE repo = %s"
-        args = (limit, repo)
     dsn_to_use = _resolve_dsn(dsn)
     try:
         conn = psycopg2.connect(dsn_to_use)
@@ -336,6 +326,40 @@ def recent_events(*, limit: int = 10, dsn: str = "", repo: str | None = None) ->
             body = {"raw": payload}
         out.append({"id": event_id, "created_at": ts, **body})
     return out
+
+
+def recent_events(*, limit: int = 10, dsn: str = "", repo: str | None = None) -> list[dict[str, Any]]:
+    """Read the most recent `limit` events from the table.
+
+    Used by `tmq status` and the pane UI to show "what just happened".
+    Returns the parsed ``payload`` JSON for each row, plus the
+    ``id`` and ``created_at`` for stable ordering.
+    """
+    sql = "SELECT id, created_at, payload FROM tms_review.events"
+    args: tuple[Any, ...] = ()
+    if repo:
+        sql += " WHERE repo = %s"
+        args += (repo,)
+    sql += " ORDER BY created_at DESC LIMIT %s"
+    args += (limit,)
+    return _read_rows(sql, args, dsn)
+
+
+def dispatch_history(*, repo: str, issue: int, limit: int = 3, dsn: str = "") -> list[dict[str, Any]]:
+    """Prior successful dispatches for one (repo, issue), newest first.
+
+    Reads ``event_type = 'dispatch'`` rows only: spawn-failure rows carry no
+    session and leave no trail to point a fresh agent at. Used by the
+    prior-attempts prompt block (tmq#27).
+    """
+    if limit < 1:
+        return []
+    sql = (
+        "SELECT id, created_at, payload FROM tms_review.events "
+        "WHERE event_type = %s AND repo = %s AND issue = %s "
+        "ORDER BY created_at DESC LIMIT %s"
+    )
+    return _read_rows(sql, ("dispatch", repo, issue, limit), dsn)
 
 
 def warn(msg: str, *, stream: Any = sys.stderr) -> None:
