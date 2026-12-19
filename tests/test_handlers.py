@@ -88,6 +88,7 @@ def test_dispatch_embeds_prior_attempts_block(mock_fetch, mock_wt, mock_spawn, m
     assert kwargs["gh_slug"] == "bogocat/distillery"
     assert kwargs["cwd"] == "/root/wt-distillery-245"
     assert "dsn" in kwargs, "settings.events_dsn must reach the ledger lookup"
+    assert kwargs["dispatch_type"] == "feature"
     assert "shared_checkout" in kwargs
     with open(result["prompt_path"], encoding="utf-8") as fh:
         text = fh.read()

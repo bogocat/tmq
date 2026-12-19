@@ -31,6 +31,7 @@ from pathlib import Path
 from tmq import events
 
 MAX_ATTEMPTS = 3
+MAX_TRANSCRIPT_FILES = 200
 TRANSCRIPT_SCAN_BYTES = 256 * 1024
 MAX_STATUS_LINES = 20
 MAX_LOG_LINES = 10
@@ -55,11 +56,11 @@ JQ_RECIPE = (
 PRIOR_HEADER = """\
 ## Prior attempts on this ticket
 
-A previous dispatch to this ticket is on record (its outcome is not recorded
-here). Its trail still exists on disk — read it before planning, and do not
-re-derive what it already established. The prior transcript holds whatever
-plan it wrote and the hypotheses it ruled out; its proof artifacts are in the
-evidence directory.
+The ledger records one or more earlier dispatches for this ticket (their
+outcomes are not recorded there). Whatever trail actually resolved on disk is
+listed below — transcripts, evidence directories, leftover checkout state. Read
+the listed trail before planning, and do not re-derive what the prior attempt
+already established.
 """
 
 
@@ -70,6 +71,7 @@ class Attempt:
     created_at: object
     session: str
     model: str
+    dispatch_type: str = ""
     worktree: str = ""
     transcript: Path | None = None
     transcript_stats: str = ""
@@ -96,14 +98,6 @@ def session_dir_for(cwd: str, *, sessions_root: Path | None = None) -> Path:
     slug = re.sub(r"^[/\\]", "", resolved)
     slug = re.sub(r"[/\\:]", "-", slug)
     return root / f"--{slug}--"
-
-
-def _mentions_issue(text: str, gh_slug: str, number: int) -> bool:
-    """True when ``text`` carries the dispatch header ``Issue: <gh>#<n>``.
-
-    The negative lookahead keeps ``#27`` from matching ``#270`` / ``#2710``.
-    """
-    return re.search(rf"Issue: {re.escape(gh_slug)}#{number}(?!\d)", text) is not None
 
 
 def _transcript_mentions_issue(path: Path, gh_slug: str, number: int) -> bool:
@@ -148,11 +142,8 @@ def matching_transcripts(
     directory = session_dir_for(cwd, sessions_root=sessions_root)
     if not directory.is_dir():
         return []
-    return [
-        path
-        for path in sorted(directory.glob("*.jsonl"), key=_mtime, reverse=True)
-        if _transcript_mentions_issue(path, gh_slug, number)
-    ]
+    newest = sorted(directory.glob("*.jsonl"), key=_mtime, reverse=True)[:MAX_TRANSCRIPT_FILES]
+    return [path for path in newest if _transcript_mentions_issue(path, gh_slug, number)]
 
 
 def _parse_time(value: object) -> datetime | None:
@@ -202,7 +193,7 @@ def _transcript_stats(path: Path) -> str:
 
 def _evidence_files(session: str, *, evidence_root: Path | None = None) -> list[str]:
     """File names under ``~/.tms/evidence/<session>/`` (empty when absent)."""
-    if not session:
+    if not session or "/" in session or "\\" in session or ".." in session:
         return []
     root = evidence_root or DEFAULT_EVIDENCE_ROOT
     directory = root / session
@@ -268,7 +259,8 @@ def worktree_state(cwd: str) -> str:
             lines.append(f"{ahead} commit(s) ahead of {base}:")
             lines.extend(f"  {_clean(line)}" for line in log.splitlines() if line.strip())
     else:
-        lines.append("base ref unavailable (no origin/HEAD, origin/main, main) — commits ahead unknown")
+        tried = ", ".join(("origin/HEAD", *GIT_BASE_CANDIDATES))
+        lines.append(f"base ref unavailable ({tried}) — commits ahead unknown")
     status = _git(cwd, ["status", "--short"])
     if status:
         changed = [_clean(line) for line in status.splitlines() if line.strip()]
@@ -288,35 +280,54 @@ def _short_time(raw: object) -> str:
     return parsed.strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _closest_transcript(
-    cwd: str,
+def _assign_transcripts(
+    rows: list[dict[str, object]],
+    *,
     gh_slug: str,
     number: int,
-    row_time: datetime | None,
-    claimed: set[Path],
-    *,
+    cwd: str,
     sessions_root: Path | None,
-) -> Path | None:
-    """Pick the unclaimed transcript whose session start is nearest ``row_time``."""
-    candidates = [
-        path for path in matching_transcripts(cwd, gh_slug, number, sessions_root=sessions_root) if path not in claimed
-    ]
-    if not candidates:
-        return None
-    if row_time is None:
-        return candidates[0]
-    best: Path | None = None
-    best_delta: float | None = None
-    for path in candidates:
-        start = _transcript_start(path)
-        if start is None:
+) -> dict[int, Path]:
+    """Pair ledger rows with transcripts globally by smallest time delta.
+
+    All candidate (row, transcript) pairs within ``PAIR_WINDOW_SECONDS`` are
+    ranked by ``|session-start - dispatch-time|`` and assigned smallest-first,
+    each row and each transcript used at most once. Global (not per-row
+    greedy) matters: a newer attempt that left *no* transcript must not grab
+    an older attempt's transcript merely because it was processed first.
+    """
+    dir_cache: dict[str, list[Path]] = {}
+
+    def candidates_for(directory_cwd: str) -> list[Path]:
+        if directory_cwd not in dir_cache:
+            dir_cache[directory_cwd] = matching_transcripts(directory_cwd, gh_slug, number, sessions_root=sessions_root)
+        return dir_cache[directory_cwd]
+
+    ranked: list[tuple[float, int, Path]] = []
+    for index, row in enumerate(rows):
+        row_cwd = str(row.get("worktree") or cwd)
+        row_time = _parse_time(row.get("created_at") or row.get("event_timestamp"))
+        if row_time is None:
             continue
-        delta = abs((start - row_time).total_seconds())
-        if delta > PAIR_WINDOW_SECONDS:
+        for path in candidates_for(row_cwd):
+            start = _transcript_start(path)
+            if start is None:
+                continue
+            delta = abs((start - row_time).total_seconds())
+            if delta <= PAIR_WINDOW_SECONDS:
+                ranked.append((delta, index, path))
+
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    assigned_rows: set[int] = set()
+    assigned_paths: set[Path] = set()
+    mapping: dict[int, Path] = {}
+    for _delta, index, path in ranked:
+        if index in assigned_rows or path in assigned_paths:
             continue
-        if best_delta is None or delta < best_delta:
-            best, best_delta = path, delta
-    return best
+        mapping[index] = path
+        assigned_rows.add(index)
+        assigned_paths.add(path)
+    return mapping
 
 
 def resolve_attempts(
@@ -327,6 +338,7 @@ def resolve_attempts(
     cwd: str,
     dsn: str = "",
     limit: int = MAX_ATTEMPTS,
+    dispatch_type: str = "",
     sessions_root: Path | None = None,
     evidence_root: Path | None = None,
 ) -> list[Attempt]:
@@ -335,29 +347,30 @@ def resolve_attempts(
     Each ledger row names the checkout its session ran in (``worktree``), so
     that checkout — not only the current dispatch's cwd — is scanned; a
     review in the main checkout and a fix-review in a worktree are different
-    session dirs. A transcript is paired with the row whose dispatch time is
-    nearest its session-start stamp (bounded window), never by list index.
+    session dirs. Transcripts are assigned globally by nearest session-start
+    stamp within a window, never by list index and never per-row greedy.
+
+    ``dispatch_type`` restricts the ledger lookup for **review** dispatches
+    only — a reviewer is never pointed at the author's session (review
+    independence). Author dispatches (feature/fix/chore/fix-review) see every
+    prior attempt on the ticket, whatever its type.
     """
-    rows = events.dispatch_history(repo=repo, issue=issue, limit=limit, dsn=dsn)
+    ledger_type = "review" if dispatch_type == "review" else None
+    rows = events.dispatch_history(repo=repo, issue=issue, limit=limit, dsn=dsn, dispatch_type=ledger_type)
     if not rows:
         return []
-    claimed: set[Path] = set()
+    assigned = _assign_transcripts(rows, gh_slug=gh_slug, number=issue, cwd=cwd, sessions_root=sessions_root)
     attempts: list[Attempt] = []
-    for row in rows:
+    for index, row in enumerate(rows):
         session = str(row.get("session") or "")
-        row_cwd = str(row.get("worktree") or cwd)
-        row_time_raw = row.get("created_at") or row.get("event_timestamp") or ""
-        transcript = _closest_transcript(
-            row_cwd, gh_slug, issue, _parse_time(row_time_raw), claimed, sessions_root=sessions_root
-        )
-        if transcript is not None:
-            claimed.add(transcript)
+        transcript = assigned.get(index)
         attempts.append(
             Attempt(
-                created_at=row_time_raw,
+                created_at=row.get("created_at") or row.get("event_timestamp") or "",
                 session=session,
                 model=str(row.get("model") or ""),
-                worktree=row_cwd,
+                dispatch_type=str(row.get("dispatch_type") or ""),
+                worktree=str(row.get("worktree") or cwd),
                 transcript=transcript,
                 transcript_stats=_transcript_stats(transcript) if transcript is not None else "",
                 evidence=tuple(_evidence_files(session, evidence_root=evidence_root)),
@@ -372,23 +385,25 @@ def render_block(attempts: list[Attempt], *, worktree: str = "", shared_checkout
         return ""
     lines = [PRIOR_HEADER]
     for number, attempt in enumerate(attempts, start=1):
-        bits = [attempt.session or "(unknown session)"]
+        # Ledger/evidence strings are repo-controlled text going into a prompt:
+        # strip control chars + cap length so they cannot spoof a marker line.
+        bits = [_clean(attempt.session) or "(unknown session)"]
         when = _short_time(attempt.created_at)
         if when:
-            bits.append(when)
+            bits.append(_clean(when))
         if attempt.model:
-            bits.append(attempt.model)
+            bits.append(_clean(attempt.model))
         lines.append(f"{number}. " + " · ".join(bits))
         if attempt.worktree and cwd and attempt.worktree != cwd:
-            lines.append(f"   - checkout: `{attempt.worktree}` (different from this dispatch's cwd)")
+            lines.append(f"   - checkout: `{_clean(attempt.worktree)}` (different from this dispatch's cwd)")
         if attempt.transcript is not None:
             stats = f" ({attempt.transcript_stats})" if attempt.transcript_stats else ""
             lines.append(f"   - transcript: `{attempt.transcript}`{stats}")
         else:
             lines.append("   - transcript: none found in that checkout's session directory")
         if attempt.evidence:
-            names = ", ".join(attempt.evidence)
-            lines.append(f"   - evidence: `~/.tms/evidence/{attempt.session}/` — {names}")
+            names = ", ".join(_clean(name) for name in attempt.evidence)
+            lines.append(f"   - evidence: `~/.tms/evidence/{_clean(attempt.session)}/` — {names}")
     if worktree:
         lines.append("")
         if shared_checkout:
@@ -396,9 +411,10 @@ def render_block(attempts: list[Attempt], *, worktree: str = "", shared_checkout
         else:
             lines.append("Worktree state (this checkout):")
         lines.extend(f"  {line}" for line in worktree.splitlines())
-    lines.append("")
-    lines.append("Read the last assistant turns of a transcript before planning:")
-    lines.append(f"    {JQ_RECIPE}")
+    if any(attempt.transcript is not None for attempt in attempts):
+        lines.append("")
+        lines.append("Read the last assistant turns of a transcript before planning:")
+        lines.append(f"    {JQ_RECIPE}")
     lines.append("")
     lines.append("---")
     lines.append("")
@@ -413,6 +429,7 @@ def collect_block(
     cwd: str,
     dsn: str = "",
     limit: int = MAX_ATTEMPTS,
+    dispatch_type: str = "",
     shared_checkout: bool = False,
     sessions_root: Path | None = None,
     evidence_root: Path | None = None,
@@ -430,6 +447,7 @@ def collect_block(
             cwd=cwd,
             dsn=dsn,
             limit=limit,
+            dispatch_type=dispatch_type,
             sessions_root=sessions_root,
             evidence_root=evidence_root,
         )

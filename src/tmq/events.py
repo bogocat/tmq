@@ -316,7 +316,11 @@ def _read_rows(sql: str, args: tuple[Any, ...], dsn: str) -> list[dict[str, Any]
 
     dsn_to_use = _resolve_dsn(dsn)
     try:
-        conn = psycopg2.connect(dsn_to_use, connect_timeout=CONNECT_TIMEOUT_SECONDS)
+        conn = psycopg2.connect(
+            dsn_to_use,
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            options=f"-c statement_timeout={CONNECT_TIMEOUT_SECONDS * 1000}",
+        )
     except Exception as exc:
         raise EventError(f"connect to events DB failed: {exc}") from exc
     try:
@@ -358,7 +362,14 @@ def recent_events(*, limit: int = 10, dsn: str = "", repo: str | None = None) ->
     return _read_rows(sql, args, dsn)
 
 
-def dispatch_history(*, repo: str, issue: int, limit: int = 3, dsn: str = "") -> list[dict[str, Any]]:
+def dispatch_history(
+    *,
+    repo: str,
+    issue: int,
+    limit: int = 3,
+    dsn: str = "",
+    dispatch_type: str | None = None,
+) -> list[dict[str, Any]]:
     """Prior dispatches that left a trail, for one (repo, issue), newest first.
 
     Filters to ``event_type = 'dispatch'`` rows **that carry a session name**:
@@ -372,10 +383,15 @@ def dispatch_history(*, repo: str, issue: int, limit: int = 3, dsn: str = "") ->
     sql = (
         "SELECT id, created_at, payload FROM tms_review.events "
         "WHERE event_type = %s AND repo = %s AND issue = %s "
-        "AND session IS NOT NULL AND session <> '' "
-        "ORDER BY created_at DESC LIMIT %s"
+        "AND session IS NOT NULL AND session <> ''"
     )
-    return _read_rows(sql, ("dispatch", repo, issue, limit), dsn)
+    args: tuple[Any, ...] = ("dispatch", repo, issue)
+    if dispatch_type:
+        sql += " AND dispatch_type = %s"
+        args += (dispatch_type,)
+    sql += " ORDER BY created_at DESC LIMIT %s"
+    args += (limit,)
+    return _read_rows(sql, args, dsn)
 
 
 def warn(msg: str, *, stream: Any = sys.stderr) -> None:

@@ -284,3 +284,14 @@ class TestEventReads:
 
             dispatch_history(repo="distillery", issue=1011, limit=1)
         assert mock_connect.call_args.kwargs.get("connect_timeout") == 5
+
+    def test_dispatch_history_optional_dispatch_type_filter(self):
+        with patch("psycopg2.connect") as mock_connect:
+            cursor = self._mock_read(mock_connect, [])
+            from tmq.events import dispatch_history
+
+            dispatch_history(repo="tmq", issue=17, limit=2, dispatch_type="review")
+            sql, params = cursor.execute.call_args[0]
+        assert "AND dispatch_type = %s" in sql
+        assert sql.index("dispatch_type = %s") < sql.index("ORDER BY")
+        assert params == ("dispatch", "tmq", 17, "review", 2)

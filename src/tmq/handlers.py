@@ -358,6 +358,7 @@ def _build_dispatch_result(
         gh_slug=entry.gh,
         cwd=wt_res.cwd,
         dsn=settings.events_dsn,
+        dispatch_type=args.issue_type,
         shared_checkout=not wt_res.is_worktree,
     )
     if pr is not None and args.issue_type == "fix-review":
