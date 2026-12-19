@@ -260,3 +260,46 @@ def test_fix_review_prompt_labels_findings_immediately():
     assert "AGENTS_MARKER_CONTRACT" not in between
     assert "## State contract" not in between, "the findings header must not be orphaned by other sections"
     assert review in out[fence_idx:], "the findings body follows its header"
+
+
+def test_prior_attempts_block_lands_before_issue_body():
+    """tmq#27: the prior-attempts pointer precedes the body, not after it."""
+    pi = _prompt_input()
+    issue = _fake_issue()
+    block = "## Prior attempts on this ticket\n\n1. feat-tmq#9 · 2026-12-16 13:37 UTC · k3.1-pro\n---\n\n"
+    out = prompt.build_issue_prompt(pi, issue, prior_attempts=block)
+    assert block in out
+    assert out.index("Prior attempts") < out.index("Issue body")
+
+
+def test_empty_prior_attempts_leaves_issue_prompt_unchanged():
+    """No history must render exactly what it rendered before tmq#27."""
+    pi = _prompt_input()
+    issue = _fake_issue()
+    baseline = prompt.build_issue_prompt(pi, issue)
+    assert prompt.build_issue_prompt(pi, issue, prior_attempts="") == baseline
+    assert "Prior attempts" not in baseline
+
+
+def test_prior_attempts_block_lands_in_review_prompts_before_pr_body():
+    from tmq.gh import PrView, Verdict
+
+    pi = _prompt_input()
+    block = "## Prior attempts on this ticket\n\n1. review-tmq#10 · 2026-12-16 13:37 UTC\n---\n\n"
+    pr = PrView(
+        number=10,
+        title="Test PR",
+        body="PR body",
+        url="https://github.com/bogocat/tmq/pull/10",
+        state="OPEN",
+        base_ref="main",
+        head_ref="feat/test",
+        head_sha="abcdef1234567890abcdef1234567890abcdef12",
+    )
+    out = prompt.build_pr_prompt(pi, pr, session_name="review-tmq#10", prior_attempts=block)
+    assert block in out
+    assert out.index("Prior attempts") < out.index("PR body")
+    verdict = Verdict(result="FAIL", sha="abcdef1", body="## P0\nfinding")
+    fix_out = prompt.build_fix_review_prompt(pi, pr, verdict, session_name="fix-review-tmq#10", prior_attempts=block)
+    assert block in fix_out
+    assert fix_out.index("Prior attempts") < fix_out.index("PR body (for context)")

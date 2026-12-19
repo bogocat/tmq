@@ -303,6 +303,50 @@ def log_dispatch_failed(
     )
 
 
+CONNECT_TIMEOUT_SECONDS = 5
+
+
+def _read_rows(sql: str, args: tuple[Any, ...], dsn: str) -> list[dict[str, Any]]:
+    """Run a SELECT over ``tms_review.events`` and decode the payload column.
+
+    The read sits on the dispatch path (prior-attempt lookup, tmq#27), so it
+    carries a connect timeout — an unreachable DB must not hang a dispatch.
+    """
+    import psycopg2
+
+    dsn_to_use = _resolve_dsn(dsn)
+    try:
+        conn = psycopg2.connect(
+            dsn_to_use,
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            options=f"-c statement_timeout={CONNECT_TIMEOUT_SECONDS * 1000}",
+        )
+    except Exception as exc:
+        raise EventError(f"connect to events DB failed: {exc}") from exc
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(sql, args)
+            rows = cur.fetchall()
+    except Exception as exc:
+        raise EventError(f"events read failed: {exc}") from exc
+    finally:
+        conn.close()
+    out: list[dict[str, Any]] = []
+    for event_id, ts, payload in rows:
+        body: Any = {}
+        if isinstance(payload, str):
+            try:
+                body = json.loads(payload)
+            except json.JSONDecodeError:
+                body = {"raw": payload}
+        elif isinstance(payload, dict):
+            body = payload
+        if not isinstance(body, dict):
+            body = {"raw": body}
+        out.append({"id": event_id, "created_at": ts, **body})
+    return out
+
+
 def recent_events(*, limit: int = 10, dsn: str = "", repo: str | None = None) -> list[dict[str, Any]]:
     """Read the most recent `limit` events from the table.
 
@@ -310,32 +354,46 @@ def recent_events(*, limit: int = 10, dsn: str = "", repo: str | None = None) ->
     Returns the parsed ``payload`` JSON for each row, plus the
     ``id`` and ``created_at`` for stable ordering.
     """
-    import psycopg2
-
-    sql = "SELECT id, created_at, payload FROM tms_review.events ORDER BY created_at DESC LIMIT %s"
-    args: tuple[Any, ...] = (limit,)
+    sql = "SELECT id, created_at, payload FROM tms_review.events"
+    args: tuple[Any, ...] = ()
     if repo:
         sql += " WHERE repo = %s"
-        args = (limit, repo)
-    dsn_to_use = _resolve_dsn(dsn)
-    try:
-        conn = psycopg2.connect(dsn_to_use)
-    except Exception as exc:
-        raise EventError(f"connect to events DB failed: {exc}") from exc
-    try:
-        with conn, conn.cursor() as cur:
-            cur.execute(sql, args)
-            rows = cur.fetchall()
-    finally:
-        conn.close()
-    out: list[dict[str, Any]] = []
-    for event_id, ts, payload in rows:
-        try:
-            body = json.loads(payload) if isinstance(payload, str) else payload
-        except json.JSONDecodeError:
-            body = {"raw": payload}
-        out.append({"id": event_id, "created_at": ts, **body})
-    return out
+        args += (repo,)
+    sql += " ORDER BY created_at DESC LIMIT %s"
+    args += (limit,)
+    return _read_rows(sql, args, dsn)
+
+
+def dispatch_history(
+    *,
+    repo: str,
+    issue: int,
+    limit: int = 3,
+    dsn: str = "",
+    dispatch_type: str | None = None,
+) -> list[dict[str, Any]]:
+    """Prior dispatches that left a trail, for one (repo, issue), newest first.
+
+    Filters to ``event_type = 'dispatch'`` rows **that carry a session name**:
+    spawn-failure rows and legacy tms rows have an empty session and leave no
+    trail to point a fresh agent at — letting them into the window would push
+    real attempts out and mis-pair transcripts (tmq#27 review). Used by the
+    prior-attempts prompt block.
+    """
+    if limit < 1:
+        return []
+    sql = (
+        "SELECT id, created_at, payload FROM tms_review.events "
+        "WHERE event_type = %s AND repo = %s AND issue = %s "
+        "AND session IS NOT NULL AND session <> ''"
+    )
+    args: tuple[Any, ...] = ("dispatch", repo, issue)
+    if dispatch_type:
+        sql += " AND dispatch_type = %s"
+        args += (dispatch_type,)
+    sql += " ORDER BY created_at DESC LIMIT %s"
+    args += (limit,)
+    return _read_rows(sql, args, dsn)
 
 
 def warn(msg: str, *, stream: Any = sys.stderr) -> None:

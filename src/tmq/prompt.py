@@ -228,32 +228,42 @@ def _pr_body(pr: PrView) -> str:
     )
 
 
-def build_issue_prompt(p: PromptInput, issue: IssueView) -> str:
-    """Build a dispatch prompt for an issue-number input (feature/fix/chore)."""
+def build_issue_prompt(p: PromptInput, issue: IssueView, *, prior_attempts: str = "") -> str:
+    """Build a dispatch prompt for an issue-number input (feature/fix/chore).
+
+    ``prior_attempts`` is the optional pointer block from ``tmq.prior`` for an
+    earlier dispatch to the same ticket (tmq#27). Empty string = no prior
+    attempts, and the prompt is byte-identical to the pre-tmq#27 shape.
+    """
     parts = [
         _header(p),
         AC_HEADER,
         AGENTS_MARKER_CONTRACT,
         CHUNKING_POLICY,
-        _issue_body(issue),
     ]
+    if prior_attempts:
+        parts.append(prior_attempts)
+    parts.append(_issue_body(issue))
     return "\n".join(parts)
 
 
-def build_pr_prompt(p: PromptInput, pr: PrView, *, session_name: str) -> str:
+def build_pr_prompt(p: PromptInput, pr: PrView, *, session_name: str, prior_attempts: str = "") -> str:
     """Build a review prompt. The 'AC' for review is the PR's diff + description.
 
     Reviewers get the verdict + lifecycle contracts, NOT the author
     marker contract or the AC header (both instruct AGENT-STATE markers,
     which are author-only — tms#138). ``session_name`` is interpolated
-    into the self-close teardown step.
+    into the self-close teardown step. ``prior_attempts`` is the optional
+    prior-attempt pointer block (tmq#27).
     """
     parts = [
         _header(p),
         REVIEW_VERDICT_CONTRACT,
         REVIEW_LIFECYCLE_TEMPLATE.format(session=session_name),
-        _pr_body(pr),
     ]
+    if prior_attempts:
+        parts.append(prior_attempts)
+    parts.append(_pr_body(pr))
     return "\n".join(parts)
 
 
@@ -263,6 +273,7 @@ def build_fix_review_prompt(
     verdict: Verdict,
     *,
     session_name: str,
+    prior_attempts: str = "",
 ) -> str:
     """Build a fix-review prompt: fix the P0/P1s from a FAIL verdict.
 
@@ -272,7 +283,8 @@ def build_fix_review_prompt(
     (tmq#17 review P1-2/P1-3) — so the prompt's premise is always true.
     ``session_name`` is accepted for signature symmetry with the other
     builders; fixers do NOT self-close (their session stays alive for the
-    follow-up review, like a feature dispatch).
+    follow-up review, like a feature dispatch). ``prior_attempts`` is the
+    optional prior-attempt pointer block (tmq#27).
     """
     findings_header = REVIEW_FINDINGS_HEADER.format(
         result=verdict.result,
@@ -285,9 +297,11 @@ def build_fix_review_prompt(
         AGENTS_MARKER_CONTRACT,
         findings_header,
         "```markdown\n" + (verdict.body or "(no review body)") + "\n```\n",
-        PR_BODY_AFTER_REVIEW,
-        _pr_body(pr),
     ]
+    if prior_attempts:
+        parts.append(prior_attempts)
+    parts.append(PR_BODY_AFTER_REVIEW)
+    parts.append(_pr_body(pr))
     return "\n".join(parts)
 
 

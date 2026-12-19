@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from tmq import events, gh, spawn
+from tmq import prior as prior_mod
 from tmq import prompt as prompt_mod
 from tmq import worktree as wt
 from tmq.registry import RegistryError, RepoEntry, machine_summary
@@ -347,14 +348,29 @@ def _build_dispatch_result(
         issue_type=args.issue_type,
         agent=args.agent,
     )
+    # Prior-attempt pointer block (tmq#27): if this ticket was dispatched
+    # before, tell the fresh agent where the dead attempt's trail lives so it
+    # does not re-derive the work. Best-effort by contract — a history lookup
+    # failure must never fail the dispatch.
+    prior_attempts = prior_mod.collect_block(
+        repo=args.repo,
+        issue=dispatch_number,
+        gh_slug=entry.gh,
+        cwd=wt_res.cwd,
+        dsn=settings.events_dsn,
+        dispatch_type=args.issue_type,
+        shared_checkout=not wt_res.is_worktree,
+    )
     if pr is not None and args.issue_type == "fix-review":
         if review_verdict is None:  # pragma: no cover - the gate above always returns one
             raise TmQExternalError("unreachable: fix-review prompt build without a verdict")
-        body = prompt_mod.build_fix_review_prompt(prompt_input, pr, review_verdict, session_name=session_name)
+        body = prompt_mod.build_fix_review_prompt(
+            prompt_input, pr, review_verdict, session_name=session_name, prior_attempts=prior_attempts
+        )
     elif pr is not None:
-        body = prompt_mod.build_pr_prompt(prompt_input, pr, session_name=session_name)
+        body = prompt_mod.build_pr_prompt(prompt_input, pr, session_name=session_name, prior_attempts=prior_attempts)
     else:
-        body = prompt_mod.build_issue_prompt(prompt_input, issue_for_prompt)  # type: ignore[arg-type]
+        body = prompt_mod.build_issue_prompt(prompt_input, issue_for_prompt, prior_attempts=prior_attempts)  # type: ignore[arg-type]
     prompt_path = spawn.prompt_path_for(session_name)
     prompt_path.parent.mkdir(parents=True, exist_ok=True)
     prompt_path.write_text(body, encoding="utf-8")

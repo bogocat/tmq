@@ -28,6 +28,17 @@ def settings() -> handlers.Settings:
     )
 
 
+@pytest.fixture(autouse=True)
+def _stub_prior_lookup():
+    """Keep every handler test off the real events DB and ~/.tms evidence.
+
+    Individual tests override this with their own patch of
+    `tmq.handlers.prior_mod.collect_block` when they assert on it.
+    """
+    with mock.patch("tmq.handlers.prior_mod.collect_block", return_value=""):
+        yield
+
+
 def _fake_issue(repo: str, n: int) -> IssueView:
     return IssueView(
         number=n,
@@ -49,6 +60,40 @@ def _fake_pr(repo: str, n: int) -> PrView:
         base_ref="main",
         head_ref=f"feat/pr-{n}",
     )
+
+
+@mock.patch("tmq.events.append_event")
+@mock.patch("tmq.spawn.spawn")
+@mock.patch("tmq.worktree.create")
+@mock.patch("tmq.gh.fetch_issue")
+def test_dispatch_embeds_prior_attempts_block(mock_fetch, mock_wt, mock_spawn, mock_event, settings):
+    """A re-dispatch carries a pointer to the dead attempt's trail (tmq#27)."""
+    mock_fetch.return_value = _fake_issue("distillery", 245)
+    mock_wt.return_value = mock.Mock(cwd="/root/wt-distillery-245", branch="feat/issue-245-x")
+    mock_spawn.side_effect = lambda req: mock.Mock(
+        mode="aoe", session_name="feat-distillery#245", prompt_path=str(req.prompt_path)
+    )
+    mock_event.return_value = "uuid-3"
+    block = (
+        "## Prior attempts on this ticket\n\n"
+        "1. feat-distillery#245 · 2026-12-16 13:37 UTC · k3.1-pro\n"
+        "   - transcript: `/tmp/t.jsonl` (84 lines, 1.4 MB)\n"
+        "---\n\n"
+    )
+    with mock.patch("tmq.handlers.prior_mod.collect_block", return_value=block) as lookup:
+        result = handlers.handle_dispatch({"args": {"repo": "distillery", "issue": 245}}, settings=settings)
+    kwargs = lookup.call_args.kwargs
+    assert kwargs["repo"] == "distillery"
+    assert kwargs["issue"] == 245
+    assert kwargs["gh_slug"] == "bogocat/distillery"
+    assert kwargs["cwd"] == "/root/wt-distillery-245"
+    assert "dsn" in kwargs, "settings.events_dsn must reach the ledger lookup"
+    assert kwargs["dispatch_type"] == "feature"
+    assert "shared_checkout" in kwargs
+    with open(result["prompt_path"], encoding="utf-8") as fh:
+        text = fh.read()
+    assert block in text, "prior-attempts block must land in the dispatch prompt"
+    assert text.index("Prior attempts") < text.index("Issue body")
 
 
 @mock.patch("tmq.events.append_event")
