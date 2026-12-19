@@ -6,11 +6,13 @@ issue/PR body alone, so the new agent has no idea a prior attempt existed or
 where its trail lives (tmq#27). Everything needed is still on disk:
 
 - the pi transcript under ``~/.pi/agent/sessions/--<cwd-slug>--/<ts>_<uuid>.jsonl``
-  (same worktree cwd for feature dispatches, shared main-checkout dir for
-  fix/chore), matched to the ticket by the ``Issue: <gh>#<n>`` prompt header —
-  never by mere recency, since that directory is shared across tickets;
+  in the checkout the attempt ran in (the ledger row's ``worktree`` column —
+  shared main checkout for fix/chore, per-ticket worktree for feature), matched
+  to the ticket by the dispatch prompt's ``Issue: <gh>#<n>`` header and to the
+  ledger row by session-start time (never by list position: the ledger is
+  ordered by dispatch time, transcripts by last write);
 - per-AC evidence under ``~/.tms/evidence/<session-name>/``;
-- leftover worktree state (commits ahead of origin/main + `git status`);
+- leftover checkout state (commits ahead of the resolved base ref + `git status`);
 - the dispatch ledger (``tms_review.events``) telling us which attempts existed.
 
 This module turns that into a **pointer** block for the prompt. Never transcript
@@ -23,17 +25,27 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tmq import events
 
 MAX_ATTEMPTS = 3
-TRANSCRIPT_SCAN_LINES = 400
+TRANSCRIPT_SCAN_BYTES = 256 * 1024
 MAX_STATUS_LINES = 20
 MAX_LOG_LINES = 10
+MAX_GIT_LINE_CHARS = 120
+PAIR_WINDOW_SECONDS = 12 * 3600
+GIT_TIMEOUT_SECONDS = 3.0
 
-DEFAULT_SESSIONS_ROOT = Path.home() / ".pi" / "agent" / "sessions"
+MAX_EVIDENCE_NAMES = 12
+
 DEFAULT_EVIDENCE_ROOT = Path.home() / ".tms" / "evidence"
+DISPATCH_PROMPT_MARK = "You are a dispatched coding agent."
+GIT_BASE_CANDIDATES = ("origin/main", "origin/master", "main", "master")
+
+_SESSION_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)_")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 JQ_RECIPE = (
     'jq -r \'select(.type=="message" and .message.role=="assistant")'
@@ -43,10 +55,11 @@ JQ_RECIPE = (
 PRIOR_HEADER = """\
 ## Prior attempts on this ticket
 
-A previous dispatch to this ticket did not finish. Its trail still exists on
-disk — read it before planning, and do not re-derive what it already
-established. The plan it had approved and the things it ruled out are in the
-transcript; its proof artifacts are in the evidence directory.
+A previous dispatch to this ticket is on record (its outcome is not recorded
+here). Its trail still exists on disk — read it before planning, and do not
+re-derive what it already established. The prior transcript holds whatever
+plan it wrote and the hypotheses it ruled out; its proof artifacts are in the
+evidence directory.
 """
 
 
@@ -54,27 +67,33 @@ transcript; its proof artifacts are in the evidence directory.
 class Attempt:
     """One prior dispatch row, with whatever trail could be resolved for it."""
 
-    created_at: str
+    created_at: object
     session: str
     model: str
+    worktree: str = ""
     transcript: Path | None = None
     transcript_stats: str = ""
     evidence: tuple[str, ...] = ()
 
 
+def _agent_dir() -> Path:
+    """pi's agent dir: ``PI_CODING_AGENT_DIR`` when set, else ``~/.pi/agent``."""
+    env = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    return Path(env) if env else Path.home() / ".pi" / "agent"
+
+
 def session_dir_for(cwd: str, *, sessions_root: Path | None = None) -> Path:
     """Return the pi per-cwd session directory for ``cwd``.
 
-    Mirrors pi's own slug: strip one leading separator, then map every
-    ``/``, ``\\`` and ``:`` to ``-`` and wrap in ``--…--``.
-    ``PI_CODING_AGENT_SESSION_DIR`` (set by ``--session-dir``) overrides the
-    default root.
+    Mirrors pi's ``getDefaultSessionDirPath``: resolve the path (normalises
+    trailing slashes / ``..``), strip one leading separator, map every ``/``,
+    ``\\`` and ``:`` to ``-``, wrap in ``--…--``, under
+    ``<agent-dir>/sessions``. Note ``PI_CODING_AGENT_SESSION_DIR`` is not used:
+    it replaces the whole directory (no per-cwd slug) for ``--session-dir``.
     """
-    root = sessions_root
-    if root is None:
-        env = os.environ.get("PI_CODING_AGENT_SESSION_DIR", "").strip()
-        root = Path(env) if env else DEFAULT_SESSIONS_ROOT
-    slug = re.sub(r"^[/\\]", "", cwd)
+    root = sessions_root or (_agent_dir() / "sessions")
+    resolved = os.path.abspath(cwd)  # noqa: PTH100 - lexical like node path.resolve; Path.resolve() follows symlinks
+    slug = re.sub(r"^[/\\]", "", resolved)
     slug = re.sub(r"[/\\:]", "-", slug)
     return root / f"--{slug}--"
 
@@ -88,14 +107,23 @@ def _mentions_issue(text: str, gh_slug: str, number: int) -> bool:
 
 
 def _transcript_mentions_issue(path: Path, gh_slug: str, number: int) -> bool:
-    """Scan the head of a transcript (bounded) for the issue header marker."""
+    """True when the transcript's dispatch prompt names this ticket.
+
+    Anchored on the dispatch prompt line itself (``You are a dispatched coding
+    agent.`` + the ``Issue:`` header in the same JSONL entry), not on any
+    mention anywhere in the head — an agent that quotes another ticket's
+    header in its own transcript must not be attributed to that ticket.
+    """
+    issue_re = re.compile(rf"Issue: {re.escape(gh_slug)}#{number}(?!\d)")
     try:
+        remaining = TRANSCRIPT_SCAN_BYTES
         with open(path, encoding="utf-8", errors="replace") as fh:
-            for _ in range(TRANSCRIPT_SCAN_LINES):
+            while remaining > 0:
                 line = fh.readline()
                 if not line:
                     break
-                if _mentions_issue(line, gh_slug, number):
+                remaining -= len(line)
+                if DISPATCH_PROMPT_MARK in line and issue_re.search(line):
                     return True
     except OSError:
         return False
@@ -127,8 +155,40 @@ def matching_transcripts(
     ]
 
 
+def _parse_time(value: object) -> datetime | None:
+    """Parse a ledger timestamp (ISO string or datetime) into aware UTC."""
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        normalized = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _transcript_start(path: Path) -> datetime | None:
+    """Session-start time from the filename stamp, falling back to mtime."""
+    match = _SESSION_STAMP.match(path.name)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y-%m-%dT%H-%M-%S-%fZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return None
+
+
 def _transcript_stats(path: Path) -> str:
-    """``"<lines> lines, <size> MB"`` — cheap enough for a multi-MB transcript."""
+    """``"<lines> lines, <size> MB"`` — streams in 1 MiB chunks."""
     try:
         size = path.stat().st_size
         lines = 0
@@ -149,9 +209,15 @@ def _evidence_files(session: str, *, evidence_root: Path | None = None) -> list[
     try:
         if not directory.is_dir():
             return []
-        return sorted(p.name for p in directory.iterdir())
+        names = sorted(p.name for p in directory.iterdir())
     except OSError:
         return []
+    return names[:MAX_EVIDENCE_NAMES]
+
+
+def _clean(line: str) -> str:
+    """Strip control characters and cap length before embedding git output."""
+    return _CONTROL_CHARS.sub(" ", line)[:MAX_GIT_LINE_CHARS]
 
 
 def _git(cwd: str, argv: list[str]) -> str:
@@ -161,8 +227,10 @@ def _git(cwd: str, argv: list[str]) -> str:
             ["git", "-C", cwd, *argv],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
-            timeout=10.0,
+            timeout=GIT_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -171,22 +239,39 @@ def _git(cwd: str, argv: list[str]) -> str:
     return (proc.stdout or "").strip()
 
 
+def _base_ref(cwd: str) -> str:
+    """Resolve the base ref to compare HEAD against (``""`` when unknown)."""
+    head = _git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    if head:
+        return head
+    for candidate in GIT_BASE_CANDIDATES:
+        if _git(cwd, ["rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"]):
+            return candidate
+    return ""
+
+
 def worktree_state(cwd: str) -> str:
     """Leftover work in the dispatch checkout; ``""`` when nothing to report.
 
-    Commits are measured against ``origin/main`` (the base the worktree layer
-    creates from) so a clean fresh checkout renders nothing rather than
-    parroting the repo's recent history.
+    A cwd that is missing or not a git work tree (e.g. a pruned worktree from
+    an old attempt) yields ``""`` rather than a misleading "base ref
+    unavailable" line.
     """
+    if _git(cwd, ["rev-parse", "--is-inside-work-tree"]) != "true":
+        return ""
     lines: list[str] = []
-    ahead = _git(cwd, ["rev-list", "--count", "origin/main..HEAD"])
-    if ahead and ahead != "0":
-        log = _git(cwd, ["log", "--oneline", "origin/main..HEAD", "-n", str(MAX_LOG_LINES)])
-        lines.append(f"{ahead} commit(s) ahead of origin/main:")
-        lines.extend(f"  {line}" for line in log.splitlines() if line.strip())
+    base = _base_ref(cwd)
+    if base:
+        ahead = _git(cwd, ["rev-list", "--count", f"{base}..HEAD"])
+        if ahead and ahead != "0":
+            log = _git(cwd, ["log", "--oneline", f"{base}..HEAD", "-n", str(MAX_LOG_LINES)])
+            lines.append(f"{ahead} commit(s) ahead of {base}:")
+            lines.extend(f"  {_clean(line)}" for line in log.splitlines() if line.strip())
+    else:
+        lines.append("base ref unavailable (no origin/HEAD, origin/main, main) — commits ahead unknown")
     status = _git(cwd, ["status", "--short"])
     if status:
-        changed = [line for line in status.splitlines() if line.strip()]
+        changed = [_clean(line) for line in status.splitlines() if line.strip()]
         shown = changed[:MAX_STATUS_LINES]
         lines.append(f"uncommitted changes ({len(changed)}):")
         lines.extend(f"  {line}" for line in shown)
@@ -195,22 +280,43 @@ def worktree_state(cwd: str) -> str:
     return "\n".join(lines)
 
 
-def _short_time(raw: str) -> str:
-    """``2026-12-16T13:37:05+00:00`` → ``2026-12-16 13:37 UTC`` (best effort).
+def _short_time(raw: object) -> str:
+    """Render a ledger timestamp as ``2026-12-16 13:37 UTC`` (best effort)."""
+    parsed = _parse_time(raw)
+    if parsed is None:
+        return str(raw or "").strip()
+    return parsed.strftime("%Y-%m-%d %H:%M UTC")
 
-    Only labels ``UTC`` when the timestamp actually carries a zero offset;
-    a non-UTC timestamp renders without a timezone claim.
-    """
-    text = (raw or "").strip()
-    if not text:
-        return ""
-    if "T" not in text:
-        return text
-    date, _, rest = text.partition("T")
-    clock = rest[:5]
-    if rest.endswith(("+00:00", "+00", "Z")):
-        return f"{date} {clock} UTC"
-    return f"{date} {clock}"
+
+def _closest_transcript(
+    cwd: str,
+    gh_slug: str,
+    number: int,
+    row_time: datetime | None,
+    claimed: set[Path],
+    *,
+    sessions_root: Path | None,
+) -> Path | None:
+    """Pick the unclaimed transcript whose session start is nearest ``row_time``."""
+    candidates = [
+        path for path in matching_transcripts(cwd, gh_slug, number, sessions_root=sessions_root) if path not in claimed
+    ]
+    if not candidates:
+        return None
+    if row_time is None:
+        return candidates[0]
+    best: Path | None = None
+    best_delta: float | None = None
+    for path in candidates:
+        start = _transcript_start(path)
+        if start is None:
+            continue
+        delta = abs((start - row_time).total_seconds())
+        if delta > PAIR_WINDOW_SECONDS:
+            continue
+        if best_delta is None or delta < best_delta:
+            best, best_delta = path, delta
+    return best
 
 
 def resolve_attempts(
@@ -224,34 +330,43 @@ def resolve_attempts(
     sessions_root: Path | None = None,
     evidence_root: Path | None = None,
 ) -> list[Attempt]:
-    """Join the dispatch ledger with the on-disk trail, newest attempt first."""
+    """Join the dispatch ledger with the on-disk trail, newest attempt first.
+
+    Each ledger row names the checkout its session ran in (``worktree``), so
+    that checkout — not only the current dispatch's cwd — is scanned; a
+    review in the main checkout and a fix-review in a worktree are different
+    session dirs. A transcript is paired with the row whose dispatch time is
+    nearest its session-start stamp (bounded window), never by list index.
+    """
     rows = events.dispatch_history(repo=repo, issue=issue, limit=limit, dsn=dsn)
     if not rows:
         return []
-    transcripts = matching_transcripts(cwd, gh_slug, issue, sessions_root=sessions_root)
+    claimed: set[Path] = set()
     attempts: list[Attempt] = []
-    seen_evidence: set[str] = set()
-    for index, row in enumerate(rows):
+    for row in rows:
         session = str(row.get("session") or "")
-        transcript = transcripts[index] if index < len(transcripts) else None
-        evidence: list[str] = []
-        if session and session not in seen_evidence:
-            seen_evidence.add(session)
-            evidence = _evidence_files(session, evidence_root=evidence_root)
+        row_cwd = str(row.get("worktree") or cwd)
+        row_time_raw = row.get("created_at") or row.get("event_timestamp") or ""
+        transcript = _closest_transcript(
+            row_cwd, gh_slug, issue, _parse_time(row_time_raw), claimed, sessions_root=sessions_root
+        )
+        if transcript is not None:
+            claimed.add(transcript)
         attempts.append(
             Attempt(
-                created_at=str(row.get("created_at") or row.get("event_timestamp") or ""),
+                created_at=row_time_raw,
                 session=session,
                 model=str(row.get("model") or ""),
+                worktree=row_cwd,
                 transcript=transcript,
                 transcript_stats=_transcript_stats(transcript) if transcript is not None else "",
-                evidence=tuple(evidence),
+                evidence=tuple(_evidence_files(session, evidence_root=evidence_root)),
             )
         )
     return attempts
 
 
-def render_block(attempts: list[Attempt], *, worktree: str = "") -> str:
+def render_block(attempts: list[Attempt], *, worktree: str = "", shared_checkout: bool = False, cwd: str = "") -> str:
     """Render the pointer block; ``""`` when there is nothing to point at."""
     if not attempts:
         return ""
@@ -264,17 +379,22 @@ def render_block(attempts: list[Attempt], *, worktree: str = "") -> str:
         if attempt.model:
             bits.append(attempt.model)
         lines.append(f"{number}. " + " · ".join(bits))
+        if attempt.worktree and cwd and attempt.worktree != cwd:
+            lines.append(f"   - checkout: `{attempt.worktree}` (different from this dispatch's cwd)")
         if attempt.transcript is not None:
             stats = f" ({attempt.transcript_stats})" if attempt.transcript_stats else ""
             lines.append(f"   - transcript: `{attempt.transcript}`{stats}")
         else:
-            lines.append("   - transcript: none found for this checkout")
+            lines.append("   - transcript: none found in that checkout's session directory")
         if attempt.evidence:
             names = ", ".join(attempt.evidence)
             lines.append(f"   - evidence: `~/.tms/evidence/{attempt.session}/` — {names}")
     if worktree:
         lines.append("")
-        lines.append("Worktree state (this checkout):")
+        if shared_checkout:
+            lines.append("Checkout state (shared main checkout — may include other agents' work):")
+        else:
+            lines.append("Worktree state (this checkout):")
         lines.extend(f"  {line}" for line in worktree.splitlines())
     lines.append("")
     lines.append("Read the last assistant turns of a transcript before planning:")
@@ -293,6 +413,7 @@ def collect_block(
     cwd: str,
     dsn: str = "",
     limit: int = MAX_ATTEMPTS,
+    shared_checkout: bool = False,
     sessions_root: Path | None = None,
     evidence_root: Path | None = None,
 ) -> str:
@@ -314,7 +435,11 @@ def collect_block(
         )
         if not attempts:
             return ""
-        return render_block(attempts, worktree=worktree_state(cwd))
     except Exception as exc:
         events.warn(f"prior-attempt lookup failed (continuing without it): {exc}")
         return ""
+    try:
+        worktree = worktree_state(cwd)
+    except Exception:
+        worktree = ""
+    return render_block(attempts, worktree=worktree, shared_checkout=shared_checkout, cwd=cwd)

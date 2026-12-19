@@ -303,13 +303,20 @@ def log_dispatch_failed(
     )
 
 
+CONNECT_TIMEOUT_SECONDS = 5
+
+
 def _read_rows(sql: str, args: tuple[Any, ...], dsn: str) -> list[dict[str, Any]]:
-    """Run a SELECT over ``tms_review.events`` and decode the payload column."""
+    """Run a SELECT over ``tms_review.events`` and decode the payload column.
+
+    The read sits on the dispatch path (prior-attempt lookup, tmq#27), so it
+    carries a connect timeout — an unreachable DB must not hang a dispatch.
+    """
     import psycopg2
 
     dsn_to_use = _resolve_dsn(dsn)
     try:
-        conn = psycopg2.connect(dsn_to_use)
+        conn = psycopg2.connect(dsn_to_use, connect_timeout=CONNECT_TIMEOUT_SECONDS)
     except Exception as exc:
         raise EventError(f"connect to events DB failed: {exc}") from exc
     try:
@@ -320,10 +327,16 @@ def _read_rows(sql: str, args: tuple[Any, ...], dsn: str) -> list[dict[str, Any]
         conn.close()
     out: list[dict[str, Any]] = []
     for event_id, ts, payload in rows:
-        try:
-            body = json.loads(payload) if isinstance(payload, str) else payload
-        except json.JSONDecodeError:
-            body = {"raw": payload}
+        body: Any = {}
+        if isinstance(payload, str):
+            try:
+                body = json.loads(payload)
+            except json.JSONDecodeError:
+                body = {"raw": payload}
+        elif isinstance(payload, dict):
+            body = payload
+        if not isinstance(body, dict):
+            body = {"raw": body}
         out.append({"id": event_id, "created_at": ts, **body})
     return out
 
@@ -346,17 +359,20 @@ def recent_events(*, limit: int = 10, dsn: str = "", repo: str | None = None) ->
 
 
 def dispatch_history(*, repo: str, issue: int, limit: int = 3, dsn: str = "") -> list[dict[str, Any]]:
-    """Prior successful dispatches for one (repo, issue), newest first.
+    """Prior dispatches that left a trail, for one (repo, issue), newest first.
 
-    Reads ``event_type = 'dispatch'`` rows only: spawn-failure rows carry no
-    session and leave no trail to point a fresh agent at. Used by the
-    prior-attempts prompt block (tmq#27).
+    Filters to ``event_type = 'dispatch'`` rows **that carry a session name**:
+    spawn-failure rows and legacy tms rows have an empty session and leave no
+    trail to point a fresh agent at — letting them into the window would push
+    real attempts out and mis-pair transcripts (tmq#27 review). Used by the
+    prior-attempts prompt block.
     """
     if limit < 1:
         return []
     sql = (
         "SELECT id, created_at, payload FROM tms_review.events "
         "WHERE event_type = %s AND repo = %s AND issue = %s "
+        "AND session IS NOT NULL AND session <> '' "
         "ORDER BY created_at DESC LIMIT %s"
     )
     return _read_rows(sql, ("dispatch", repo, issue, limit), dsn)

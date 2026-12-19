@@ -248,6 +248,10 @@ class TestEventReads:
         assert "event_type = %s" in sql
         assert "repo = %s" in sql
         assert "issue = %s" in sql
+        assert "session IS NOT NULL AND session <> ''" in sql, (
+            "session-less legacy/failure rows must be filtered before LIMIT"
+        )
+        assert sql.index("WHERE") < sql.index("ORDER BY") < sql.index("LIMIT")
         assert params == ("dispatch", "distillery", 1011, 3)
         assert rows == [
             {
@@ -264,3 +268,19 @@ class TestEventReads:
 
             assert dispatch_history(repo="distillery", issue=1011, limit=0) == []
         mock_connect.assert_not_called()
+
+    def test_read_rows_survives_null_payload(self):
+        with patch("psycopg2.connect") as mock_connect:
+            self._mock_read(mock_connect, [("id-2", "2026-12-16T13:37:05+00:00", None)])
+            from tmq.events import dispatch_history
+
+            rows = dispatch_history(repo="distillery", issue=1011, limit=1)
+        assert rows == [{"id": "id-2", "created_at": "2026-12-16T13:37:05+00:00"}]
+
+    def test_read_rows_uses_a_connect_timeout(self):
+        with patch("psycopg2.connect") as mock_connect:
+            self._mock_read(mock_connect, [])
+            from tmq.events import dispatch_history
+
+            dispatch_history(repo="distillery", issue=1011, limit=1)
+        assert mock_connect.call_args.kwargs.get("connect_timeout") == 5
