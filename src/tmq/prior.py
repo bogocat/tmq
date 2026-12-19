@@ -32,7 +32,8 @@ from tmq import events
 
 MAX_ATTEMPTS = 3
 MAX_TRANSCRIPT_FILES = 200
-TRANSCRIPT_SCAN_BYTES = 32 * 1024
+TRANSCRIPT_SCAN_BYTES = 256 * 1024
+HEADER_WINDOW_CHARS = 1200
 PAIR_BACKWARD_SKEW_SECONDS = 300
 STATS_READ_CAP_BYTES = 64 * 1024 * 1024
 MAX_STATUS_LINES = 20
@@ -105,24 +106,32 @@ def session_dir_for(cwd: str, *, sessions_root: Path | None = None) -> Path:
 def _transcript_mentions_issue(path: Path, gh_slug: str, number: int) -> bool:
     """True when the transcript's dispatch prompt names this ticket.
 
-    Anchored on the dispatch prompt's own header: the prompt mark, then the
-    ``Issue: <gh>#<n>`` line within a short window (the header precedes the
-    issue/PR body, so a body that *quotes* another ticket's header is out of
-    that window and does not match).
+    pi writes a ~57 KB ``system`` entry *before* the dispatch prompt, so the
+    scan reads the first ``TRANSCRIPT_SCAN_BYTES`` in byte-bounded lines until
+    the first line carrying the prompt mark (a real transcript's prompt sits
+    ~60-90 KB in). The match is then anchored on the prompt's own header — the
+    mark is the *first* one in that line and ``Issue:`` must follow within a
+    short window inside the header preamble — so a body that quotes another
+    ticket's ``Issue:`` line (or even a full header block) cannot match.
     """
     header_re = re.compile(
-        rf"{re.escape(DISPATCH_PROMPT_MARK)}[\s\S]{{0,500}}?Issue: {re.escape(gh_slug)}#{number}(?!\d)"
+        rf"{re.escape(DISPATCH_PROMPT_MARK)}[\s\S]{{0,400}}?You are working in the repository at:"
+        rf"[\s\S]{{0,400}}?Issue: {re.escape(gh_slug)}#{number}(?!\d)"
     )
+    mark = DISPATCH_PROMPT_MARK.encode()
     try:
-        remaining = TRANSCRIPT_SCAN_BYTES
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, "rb") as fh:
+            remaining = TRANSCRIPT_SCAN_BYTES
             while remaining > 0:
-                line = fh.readline()
+                line = fh.readline(remaining)
                 if not line:
-                    break
+                    return False
                 remaining -= len(line)
-                if header_re.search(line):
-                    return True
+                if mark in line:
+                    text = line.decode("utf-8", errors="replace").replace("\\n", "\n")
+                    mark_at = text.find(DISPATCH_PROMPT_MARK)
+                    header = text[mark_at : mark_at + HEADER_WINDOW_CHARS]
+                    return header_re.search(header) is not None
     except OSError:
         return False
     return False

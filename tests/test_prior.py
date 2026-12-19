@@ -36,7 +36,14 @@ def _prompt_line(gh_slug: str, number: int, *, dispatch: bool = True) -> str:
                 "type": "message",
                 "message": {
                     "role": "user",
-                    "content": (f'<file name="/tmp/tmq-prompt-x.txt">\n{mark}\n\nIssue: {gh_slug}#{number}\n'),
+                    "content": (
+                        '<file name="/tmp/tmq-prompt-x.txt">\n'
+                        f"{mark}\n\n"
+                        "You are working in the repository at: /root/wt-tmq-27\n"
+                        "Branch: feat/issue-27-prior-attempts-prompt\n\n"
+                        f"Issue: {gh_slug}#{number}\n"
+                        "Title: test\n"
+                    ),
                 },
             }
         )
@@ -678,3 +685,33 @@ def test_resolve_attempts_rejects_transcript_starting_before_dispatch(tmp_path):
 
 def test_evidence_dir_rejects_dot_session():
     assert prior._evidence_files(".", evidence_root=None) == []
+
+
+def test_transcript_with_large_system_preamble_still_matches(tmp_path):
+    """Regression: pi writes a ~57 KB system entry before the dispatch prompt.
+
+    A head-scan byte budget must cover it or attribution silently zeroes on
+    every real transcript (tmq#28 round-4 P0).
+    """
+    cwd = "/root/wt-tmq-27"
+    directory = tmp_path / "--root-wt-tmq-27--"
+    system = json.dumps({"type": "message", "message": {"role": "system", "content": "T" * 60_000}})
+    _write_transcript(directory, BASE, system + "\n" + _prompt_line("bogocat/tmq", 27))
+    found = prior.matching_transcripts(cwd, "bogocat/tmq", 27, sessions_root=tmp_path)
+    assert len(found) == 1, "prompt past a 60 KB system preamble must still be found"
+
+
+def test_transcript_with_quoted_full_header_block_does_not_match(tmp_path):
+    """A body quoting mark+preamble+Issue for another ticket must not match it."""
+    cwd = "/root/wt-tmq-27"
+    directory = tmp_path / "--root-wt-tmq-27--"
+    quoted = (
+        prior.DISPATCH_PROMPT_MARK
+        + "\n\nYou are working in the repository at: /x\nBranch: b\n\nIssue: bogocat/tmq#27\nTitle: t\n"
+    )
+    body = _prompt_line("bogocat/tmq", 28) + json.dumps(
+        {"type": "message", "message": {"role": "user", "content": "copy of another prompt:\n" + quoted}}
+    )
+    _write_transcript(directory, BASE, body)
+    assert prior.matching_transcripts(cwd, "bogocat/tmq", 27, sessions_root=tmp_path) == []
+    assert len(prior.matching_transcripts(cwd, "bogocat/tmq", 28, sessions_root=tmp_path)) == 1
