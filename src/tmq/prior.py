@@ -32,7 +32,9 @@ from tmq import events
 
 MAX_ATTEMPTS = 3
 MAX_TRANSCRIPT_FILES = 200
-TRANSCRIPT_SCAN_BYTES = 256 * 1024
+TRANSCRIPT_SCAN_BYTES = 32 * 1024
+PAIR_BACKWARD_SKEW_SECONDS = 300
+STATS_READ_CAP_BYTES = 64 * 1024 * 1024
 MAX_STATUS_LINES = 20
 MAX_LOG_LINES = 10
 MAX_GIT_LINE_CHARS = 120
@@ -56,11 +58,11 @@ JQ_RECIPE = (
 PRIOR_HEADER = """\
 ## Prior attempts on this ticket
 
-The ledger records one or more earlier dispatches for this ticket (their
-outcomes are not recorded there). Whatever trail actually resolved on disk is
-listed below — transcripts, evidence directories, leftover checkout state. Read
-the listed trail before planning, and do not re-derive what the prior attempt
-already established.
+Earlier dispatches for this ticket are on record (up to the three most recent;
+the dispatch ledger is not a status log). Below is whatever trail the lookup
+resolved on disk — transcripts, evidence directories, and this dispatch's own
+checkout state. Read the listed trail before planning, and do not re-derive what
+a prior attempt already established.
 """
 
 
@@ -103,12 +105,14 @@ def session_dir_for(cwd: str, *, sessions_root: Path | None = None) -> Path:
 def _transcript_mentions_issue(path: Path, gh_slug: str, number: int) -> bool:
     """True when the transcript's dispatch prompt names this ticket.
 
-    Anchored on the dispatch prompt line itself (``You are a dispatched coding
-    agent.`` + the ``Issue:`` header in the same JSONL entry), not on any
-    mention anywhere in the head — an agent that quotes another ticket's
-    header in its own transcript must not be attributed to that ticket.
+    Anchored on the dispatch prompt's own header: the prompt mark, then the
+    ``Issue: <gh>#<n>`` line within a short window (the header precedes the
+    issue/PR body, so a body that *quotes* another ticket's header is out of
+    that window and does not match).
     """
-    issue_re = re.compile(rf"Issue: {re.escape(gh_slug)}#{number}(?!\d)")
+    header_re = re.compile(
+        rf"{re.escape(DISPATCH_PROMPT_MARK)}[\s\S]{{0,500}}?Issue: {re.escape(gh_slug)}#{number}(?!\d)"
+    )
     try:
         remaining = TRANSCRIPT_SCAN_BYTES
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -117,7 +121,7 @@ def _transcript_mentions_issue(path: Path, gh_slug: str, number: int) -> bool:
                 if not line:
                     break
                 remaining -= len(line)
-                if DISPATCH_PROMPT_MARK in line and issue_re.search(line):
+                if header_re.search(line):
                     return True
     except OSError:
         return False
@@ -142,8 +146,13 @@ def matching_transcripts(
     directory = session_dir_for(cwd, sessions_root=sessions_root)
     if not directory.is_dir():
         return []
-    newest = sorted(directory.glob("*.jsonl"), key=_mtime, reverse=True)[:MAX_TRANSCRIPT_FILES]
-    return [path for path in newest if _transcript_mentions_issue(path, gh_slug, number)]
+    matched: list[Path] = []
+    for path in sorted(directory.glob("*.jsonl"), key=_mtime, reverse=True):
+        if _transcript_mentions_issue(path, gh_slug, number):
+            matched.append(path)
+            if len(matched) >= MAX_TRANSCRIPT_FILES:
+                break
+    return matched
 
 
 def _parse_time(value: object) -> datetime | None:
@@ -183,17 +192,23 @@ def _transcript_stats(path: Path) -> str:
     try:
         size = path.stat().st_size
         lines = 0
+        budget = STATS_READ_CAP_BYTES
         with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
+            while budget > 0:
+                chunk = fh.read(min(1 << 20, budget))
+                if not chunk:
+                    break
+                budget -= len(chunk)
                 lines += chunk.count(b"\n")
     except OSError:
         return ""
-    return f"{lines} lines, {size / (1024 * 1024):.1f} MB"
+    suffix = "+" if size > STATS_READ_CAP_BYTES else ""
+    return f"{lines}{suffix} lines, {size / (1024 * 1024):.1f} MB"
 
 
 def _evidence_files(session: str, *, evidence_root: Path | None = None) -> list[str]:
     """File names under ``~/.tms/evidence/<session>/`` (empty when absent)."""
-    if not session or "/" in session or "\\" in session or ".." in session:
+    if not session or "/" in session or "\\" in session or ".." in session or session == ".":
         return []
     root = evidence_root or DEFAULT_EVIDENCE_ROOT
     directory = root / session
@@ -209,6 +224,11 @@ def _evidence_files(session: str, *, evidence_root: Path | None = None) -> list[
 def _clean(line: str) -> str:
     """Strip control characters and cap length before embedding git output."""
     return _CONTROL_CHARS.sub(" ", line)[:MAX_GIT_LINE_CHARS]
+
+
+def _path_text(path: Path) -> str:
+    """Path as prompt text: control characters stripped, not length-capped."""
+    return _CONTROL_CHARS.sub("", str(path))
 
 
 def _git(cwd: str, argv: list[str]) -> str:
@@ -313,9 +333,9 @@ def _assign_transcripts(
             start = _transcript_start(path)
             if start is None:
                 continue
-            delta = abs((start - row_time).total_seconds())
-            if delta <= PAIR_WINDOW_SECONDS:
-                ranked.append((delta, index, path))
+            offset = (start - row_time).total_seconds()
+            if -PAIR_BACKWARD_SKEW_SECONDS <= offset <= PAIR_WINDOW_SECONDS:
+                ranked.append((abs(offset), index, path))
 
     ranked.sort(key=lambda item: (item[0], item[1]))
     assigned_rows: set[int] = set()
@@ -398,7 +418,7 @@ def render_block(attempts: list[Attempt], *, worktree: str = "", shared_checkout
             lines.append(f"   - checkout: `{_clean(attempt.worktree)}` (different from this dispatch's cwd)")
         if attempt.transcript is not None:
             stats = f" ({attempt.transcript_stats})" if attempt.transcript_stats else ""
-            lines.append(f"   - transcript: `{attempt.transcript}`{stats}")
+            lines.append(f"   - transcript: `{_path_text(attempt.transcript)}`{stats}")
         else:
             lines.append("   - transcript: none found in that checkout's session directory")
         if attempt.evidence:
@@ -453,11 +473,11 @@ def collect_block(
         )
         if not attempts:
             return ""
+        try:
+            worktree = worktree_state(cwd)
+        except Exception:
+            worktree = ""
+        return render_block(attempts, worktree=worktree, shared_checkout=shared_checkout, cwd=cwd)
     except Exception as exc:
         events.warn(f"prior-attempt lookup failed (continuing without it): {exc}")
         return ""
-    try:
-        worktree = worktree_state(cwd)
-    except Exception:
-        worktree = ""
-    return render_block(attempts, worktree=worktree, shared_checkout=shared_checkout, cwd=cwd)

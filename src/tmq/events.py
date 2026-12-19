@@ -327,6 +327,8 @@ def _read_rows(sql: str, args: tuple[Any, ...], dsn: str) -> list[dict[str, Any]
         with conn, conn.cursor() as cur:
             cur.execute(sql, args)
             rows = cur.fetchall()
+    except Exception as exc:
+        raise EventError(f"events read failed: {exc}") from exc
     finally:
         conn.close()
     out: list[dict[str, Any]] = []

@@ -631,3 +631,50 @@ def test_resolve_attempts_keeps_all_types_for_author_dispatches(tmp_path):
             evidence_root=tmp_path / "evidence",
         )
     assert lookup.call_args.kwargs["dispatch_type"] is None
+
+
+def test_quoted_issue_header_in_body_does_not_match(tmp_path):
+    """A body that quotes another ticket's header must not hijack attribution.
+
+    The whole prompt is one JSONL line; the header sits right after the prompt
+    mark, the body far below — only the header window counts.
+    """
+    cwd = "/root/wt-tmq-27"
+    directory = tmp_path / "--root-wt-tmq-27--"
+    body = _prompt_line("bogocat/tmq", 28) + json.dumps(
+        {
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": "Related: Issue: bogocat/tmq#27\n" + ("padding " * 200) + "\nIssue: bogocat/tmq#27",
+            },
+        }
+    )
+    _write_transcript(directory, BASE, body)
+    assert prior.matching_transcripts(cwd, "bogocat/tmq", 27, sessions_root=tmp_path) == []
+    assert len(prior.matching_transcripts(cwd, "bogocat/tmq", 28, sessions_root=tmp_path)) == 1
+
+
+def test_resolve_attempts_rejects_transcript_starting_before_dispatch(tmp_path):
+    """Session start cannot precede its dispatch by hours (backward skew only)."""
+    sessions_root = tmp_path / "sessions"
+    _write_transcript(
+        _session_dir(sessions_root, "/root/wt-tmq-27"),
+        BASE - timedelta(hours=6),
+        _prompt_line("bogocat/tmq", 27),
+    )
+    rows = [{"created_at": BASE.isoformat(), "session": "feat-tmq#27"}]
+    with mock.patch.object(prior.events, "dispatch_history", return_value=rows):
+        attempts = prior.resolve_attempts(
+            repo="tmq",
+            issue=27,
+            gh_slug="bogocat/tmq",
+            cwd="/root/wt-tmq-27",
+            sessions_root=sessions_root,
+            evidence_root=tmp_path / "evidence",
+        )
+    assert attempts[0].transcript is None
+
+
+def test_evidence_dir_rejects_dot_session():
+    assert prior._evidence_files(".", evidence_root=None) == []

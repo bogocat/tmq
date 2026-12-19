@@ -295,3 +295,16 @@ class TestEventReads:
         assert "AND dispatch_type = %s" in sql
         assert sql.index("dispatch_type = %s") < sql.index("ORDER BY")
         assert params == ("dispatch", "tmq", 17, "review", 2)
+
+    def test_read_rows_wraps_query_errors_in_event_error(self):
+        from tmq.events import EventError, dispatch_history
+
+        with patch("psycopg2.connect") as mock_connect:
+            mock_conn = MagicMock()
+            mock_cursor = MagicMock()
+            mock_conn.__enter__.return_value = mock_conn
+            mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+            mock_cursor.execute.side_effect = RuntimeError("canceling statement due to statement timeout")
+            mock_connect.return_value = mock_conn
+            with pytest.raises(EventError, match="events read failed"):
+                dispatch_history(repo="tmq", issue=27, limit=1)
